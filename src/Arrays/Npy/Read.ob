@@ -1,0 +1,232 @@
+MODULE Arrays.Npy;
+IMPORT A := Arrays, V := Arrays.Internal, B := Bytes, M := Bytes.Managed, F := IO.Files, IO, Math;
+
+(* Copy bytes of the file or of the array in memory. The size was checked, so a file that ends sooner was cut while it was open. *)
+PROCEDURE Fetch(VAR r: Reader; at, count: INTEGER; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR part: B.Range; n, status: INTEGER;
+BEGIN
+  part.start := at; part.count := count; status := A.Ok;
+  IF ~r.inFile THEN ASSERT(M.CopyFrom(r.data, part, dst, 0))
+  ELSE
+    IF r.position # at THEN IF F.Seek(r.file, at) # IO.Ok THEN status := V.Why(F.Reason(r.file)) END END;
+    IF status = A.Ok THEN
+      part.start := 0; r.position := at + count; n := F.ReadExactRange(r.file, dst, part, n);
+      IF n # IO.Ok THEN r.position := -1; IF F.Reason(r.file) = F.None THEN status := A.Truncated ELSE status := V.Why(F.Reason(r.file)) END END
+    END
+  END
+RETURN status
+END Fetch;
+
+(* The whole header, and whether the numbers that it promises are there. `bytes` is the size of the file. *)
+PROCEDURE Begin(VAR r: Reader; bytes: INTEGER): INTEGER;
+VAR line: Line; none: A.Shape; head: ARRAY 12 OF BYTE; status, long, count: INTEGER; i: INTEGER;   (* LIMITS.md#fixed-by-the-format *)
+BEGIN
+  r.shape := none; r.position := 0; r.blockAt := 0; r.blockCount := 0; r.row := 0; count := Math.Min(bytes, LEN(head)); status := Fetch(r, 0, count, head);
+  IF status = A.Ok THEN
+    IF (count > 0) & (head[0] # First) THEN status := A.WrongFormat END;
+    FOR i := 1 TO Math.Min(count, Magic) - 1 DO IF head[i] # Name[i - 1] THEN status := A.WrongFormat END END;
+    IF (status = A.Ok) & (count < LEN(head)) THEN status := A.Truncated END
+  END;
+  IF status = A.Ok THEN
+    (* The length has two bytes in version 1, and four in 2 and 3. *)
+    long := 2 * ORD(head[Magic] > 1);
+    IF (head[Magic] < 1) OR (head[Magic] > 3) OR (head[Magic + 1] # 0) THEN status := A.Unsupported   (* LIMITS.md#fixed-by-the-format *)
+    ELSE
+      line.count := V.Load(head, Magic + 2, 2 + long, FALSE, FALSE); r.start := Magic + 4 + long + line.count;   (* LIMITS.md#fixed-by-the-format *)
+      IF line.count > Longest THEN status := A.TooLarge
+      ELSIF r.start > bytes THEN status := A.Truncated
+      ELSE status := Fetch(r, Magic + 4 + long, line.count, line.text)                 (* LIMITS.md#fixed-by-the-format *)
+      END
+    END
+  END;
+  IF status = A.Ok THEN status := ReadLine(line, r.shape, r.big) END;
+  IF status = A.Ok THEN r.width := V.Width(r.shape.kind, r.parts); status := Count(r.shape, r.parts) END;
+  IF status = A.Ok THEN
+    (* Compared by dividing, since the promised sizes may be far beyond any file. *)
+    count := (bytes - r.start) DIV r.width;
+    IF (r.shape.rows > 0) & (r.shape.columns > 0) & (r.shape.rows > count DIV r.shape.columns) THEN status := A.Truncated
+    ELSIF (r.shape.rows = 0) OR (r.shape.columns = 0) THEN
+      IF bytes > r.start THEN status := A.TrailingData ELSIF r.shape.rows > MaxEmpty THEN status := A.TooLarge END
+    ELSIF r.shape.rows * r.shape.columns * r.width < bytes - r.start THEN status := A.TrailingData
+    END
+  END
+RETURN status
+END Begin;
+
+(** Close the file. InvalidState if it is not open. Opening something again needs a Close first. *)
+PROCEDURE Close*(VAR r: Reader): INTEGER;
+VAR status: INTEGER; none: BYTES;
+BEGIN
+  status := A.InvalidState;
+  IF r.open THEN r.open := FALSE; r.data := none; status := A.Ok; IF r.inFile THEN IF F.Close(r.file) # IO.Ok THEN status := A.Failed END END END
+RETURN status
+END Close;
+
+(** Open a file and say what is in it. Nothing is read but the header, and the size of the file is compared with it, so a file that promises
+    more than it has is refused here. After any failure `shape` is empty: all of it is 0. A Reader that was not opened needs no Close.
+
+    A file with several arrays behind each other gives TrailingData. *)
+PROCEDURE Open*(VAR r: Reader; path: STRING; VAR shape: A.Shape): INTEGER;
+VAR status, bytes, ignored: INTEGER; none: A.Shape;
+BEGIN
+  shape := none; IF r.open THEN status := A.InvalidState
+  ELSIF F.OpenRead(r.file, path) # IO.Ok THEN status := V.Why(F.Reason(r.file))
+  ELSE
+    r.inFile := TRUE; IF F.Size(r.file, bytes) # IO.Ok THEN status := V.Why(F.Reason(r.file)) ELSE status := Begin(r, bytes) END;
+    IF status = A.Ok THEN r.open := TRUE; shape := r.shape ELSE ignored := F.Close(r.file) END
+  END
+RETURN status
+END Open;
+
+(** The same for the bytes of such a file in memory, such as an entry of a .npz archive. *)
+PROCEDURE OpenBytes*(VAR r: Reader; data: BYTES; VAR shape: A.Shape): INTEGER;
+VAR status: INTEGER; none: BYTES; empty: A.Shape;
+BEGIN
+  shape := empty; IF r.open THEN status := A.InvalidState
+  ELSE
+    r.inFile := FALSE; r.data := data; status := Begin(r, LEN(data)); r.open := status = A.Ok;
+    IF r.open THEN shape := r.shape ELSE r.data := none END
+  END
+RETURN status
+END OpenBytes;
+
+(** Go to a row, from 0 for the first to the number of rows for the end. The next Read begins there. *)
+PROCEDURE Seek*(VAR r: Reader; row: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~r.open THEN status := A.InvalidState ELSIF (row < 0) OR (row > r.shape.rows) THEN status := A.InvalidRange ELSE r.row := row; status := A.Ok END
+RETURN status
+END Seek;
+
+(* Which column of a row the column number k of a file by columns is. With more than two dimensions the file counts the second one first, and a
+   row the last one. *)
+PROCEDURE ColumnOf(shape: A.Shape; k, columns: INTEGER): INTEGER;
+VAR d, c: INTEGER;
+BEGIN
+  c := 0; FOR d := 1 TO shape.dimensions - 1 DO columns := columns DIV shape.size[d]; INC(c, k MOD shape.size[d] * columns); k := k DIV shape.size[d] END
+RETURN c
+END ColumnOf;
+
+(* The next rows, into one of the two arrays. A number that cannot be given ends them: the rows before it are given now, and the next call
+   says what was wrong with it. *)
+PROCEDURE Take(VAR r: Reader; toReal: BOOLEAN; VAR reals: ARRAY OF REAL; VAR integers: ARRAY OF INTEGER; room: INTEGER; VAR rows: INTEGER): INTEGER;
+VAR run, runs, length, first, stride, i, n, p, at, from, stop, ahead, k, word, status, one, wanted, given, columns, size: INTEGER; signed, quick: BOOLEAN;
+BEGIN
+  status := A.Ok; wanted := 0; columns := 0; size := r.width * r.parts; IF r.open THEN columns := r.shape.columns DIV r.parts END;
+  IF ~r.open THEN status := A.InvalidState
+  ELSIF ~toReal & V.IsReal(r.shape.kind) THEN status := A.WrongKind
+  ELSIF r.row = r.shape.rows THEN status := A.End
+  ELSIF r.shape.columns > room THEN status := A.TooSmall
+  ELSE wanted := r.shape.rows - r.row; IF columns > 0 THEN wanted := Math.Min(wanted, room DIV r.shape.columns) END
+  END;
+  given := wanted; signed := V.IsSigned(r.shape.kind); one := A.Ok;
+  IF r.shape.byColumns & (columns > 1) THEN runs := columns; length := wanted; stride := columns ELSE runs := 1; length := wanted * columns; stride := 1 END;
+  quick := (runs = 1) & ~r.big & (toReal & (r.shape.kind = A.Real) OR ~toReal & (r.shape.kind = A.Integer));
+  run := 0; first := 0;
+  WHILE (run < runs) & (status = A.Ok) DO
+    IF runs > 1 THEN first := ColumnOf(r.shape, run, columns); at := r.start + (run * r.shape.rows + r.row) * size ELSE at := r.start + r.row * columns * size END;
+    stop := at + length * size; i := 0;
+    (* Read what comes behind too, for the next call or the next columns, if enough of these are so near. *)
+    IF (runs = 1) OR (length = r.shape.rows) OR (r.shape.rows * size <= Block DIV Near) THEN ahead := r.start + r.shape.rows * columns * size ELSE ahead := stop END;
+    WHILE (at < stop) & (status = A.Ok) DO
+      IF (at < r.blockAt) OR (at + size > r.blockAt + r.blockCount) THEN
+        r.blockAt := at; r.blockCount := Math.Min(ahead - at, Block); status := Fetch(r, at, r.blockCount, r.block); IF status # A.Ok THEN r.blockCount := 0 END
+      END;
+      IF (status = A.Ok) & quick THEN
+        (* REAL as REAL and INTEGER as INTEGER, the lowest byte first: all that the block has *)
+        n := (Math.Min(stop, r.blockAt + r.blockCount) - at) DIV 8; from := at - r.blockAt;   (* LIMITS.md#a-byte *)
+        IF toReal THEN FOR k := 0 TO n - 1 DO reals[i + k] := V.AsReal(V.Load64(r.block, from + 8 * k)) END   (* LIMITS.md#a-byte *)
+        ELSE FOR k := 0 TO n - 1 DO integers[i + k] := V.Load64(r.block, from + 8 * k) END                    (* LIMITS.md#a-byte *)
+        END;
+        INC(i, n); INC(at, 8 * n)   (* LIMITS.md#a-byte *)
+      ELSIF status = A.Ok THEN
+        FOR p := 0 TO r.parts - 1 DO
+          word := V.Load(r.block, at - r.blockAt + p * r.width, r.width, r.big, signed); k := (first + i * stride) * r.parts + p;
+          IF toReal THEN k := V.ToReal(r.shape.kind, word, reals[k]) ELSE k := V.ToInteger(r.shape.kind, word, integers[k]) END;
+          IF (k # A.Ok) & ((first + i * stride) DIV columns < given) THEN given := (first + i * stride) DIV columns; one := k END
+        END;
+        INC(at, size); INC(i)
+      END
+    END;
+    INC(run)
+  END;
+  IF status # A.Ok THEN given := 0 ELSIF (given = 0) & (one # A.Ok) THEN status := one ELSE INC(r.row, given) END;
+  rows := given   (* last, as it may be a place of `integers` *)
+RETURN status
+END Take;
+
+(** The next rows as REAL, as many whole ones as fit into `values`: the number c of row i is `values[i * columns + c]`, with the `columns` of
+    the shape. Complex values give two REALs each. End behind the last row, and TooSmall if not even one row fits. `rows` is 0 unless you get Ok.
+
+    If a number of a row cannot be given, Read ends in front of this row. The next Read gives Inexact and 0 rows, or Corrupt for a BOOLEAN
+    that is neither 0 nor 1. What stands in `values` behind the rows that were given may have changed. *)
+PROCEDURE Read*(VAR r: Reader; VAR values: ARRAY OF REAL; VAR rows: INTEGER): INTEGER;
+VAR none: ARRAY 1 OF INTEGER;
+RETURN Take(r, TRUE, values, none, LEN(values), rows)
+END Read;
+
+(** The same as INTEGER. A file with fractions gives WrongKind, also if they happen to be whole. *)
+PROCEDURE ReadIntegers*(VAR r: Reader; VAR values: ARRAY OF INTEGER; VAR rows: INTEGER): INTEGER;
+VAR none: ARRAY 1 OF REAL;
+RETURN Take(r, FALSE, none, values, LEN(values), rows)
+END ReadIntegers;
+
+(* ---- Whole files ---- *)
+
+(* Two numbers for each value would look like twice as many columns, so only a Reader gives them, with the shape. *)
+PROCEDURE IsComplex(shape: A.Shape): BOOLEAN;
+RETURN (shape.kind = A.Complex) OR (shape.kind = A.Complex32)
+END IsComplex;
+
+PROCEDURE LoadInto(path: STRING; toReal: BOOLEAN; VAR reals: ARRAY OF REAL; VAR integers: ARRAY OF INTEGER; room: INTEGER; VAR rows, columns: INTEGER): INTEGER;
+VAR r: Reader; shape: A.Shape; status, n, ignored: INTEGER;
+BEGIN
+  status := Open(r, path, shape);
+  IF status = A.Ok THEN
+    IF IsComplex(shape) OR ~toReal & V.IsReal(shape.kind) THEN status := A.WrongKind
+    ELSIF (shape.columns > 0) & (shape.rows > room DIV shape.columns) THEN status := A.TooSmall
+    ELSE
+      status := Take(r, toReal, reals, integers, room, n);
+      IF (status = A.Ok) & (n < shape.rows) THEN status := Take(r, toReal, reals, integers, room, n) ELSIF status = A.End THEN status := A.Ok END
+    END;
+    ignored := Close(r)
+  END;
+  rows := shape.rows; columns := shape.columns
+RETURN status
+END LoadInto;
+
+(** Read a whole file. The number c of row i is `values[i * columns + c]`. A file with one dimension gives one column. TooSmall says that the
+    array has no room for `rows * columns` numbers. Inexact or Corrupt if any number cannot be given: then `values` has changed all the same.
+
+    `rows` and `columns` are what the file has, also if you get TooSmall, WrongKind or Inexact. If the file could not be opened, both are 0.
+
+    A file with complex values gives WrongKind: take a Reader for it. *)
+PROCEDURE Load*(path: STRING; VAR values: ARRAY OF REAL; VAR rows, columns: INTEGER): INTEGER;
+VAR none: ARRAY 1 OF INTEGER;
+RETURN LoadInto(path, TRUE, values, none, LEN(values), rows, columns)
+END Load;
+
+(** The same as INTEGER. A file with fractions gives WrongKind too: take Load for it. *)
+PROCEDURE LoadIntegers*(path: STRING; VAR values: ARRAY OF INTEGER; VAR rows, columns: INTEGER): INTEGER;
+VAR none: ARRAY 1 OF REAL;
+RETURN LoadInto(path, FALSE, none, values, LEN(values), rows, columns)
+END LoadIntegers;
+
+(** Read a whole file into the first rows of a table, whose rows must be as long as those of the file. If not you get WrongShape, and Load or
+    Open say how long they are. TooSmall says that the table has fewer than `rows` rows. Complex values give WrongKind.
+
+    `rows` is what the file has, and 0 if the file could not be opened. *)
+PROCEDURE LoadTable*(path: STRING; VAR values: ARRAY OF ARRAY OF REAL; VAR rows: INTEGER): INTEGER;
+VAR r: Reader; shape: A.Shape; status, i, n, ignored: INTEGER;
+BEGIN
+  status := Open(r, path, shape);
+  IF status = A.Ok THEN
+    i := 0;
+    IF IsComplex(shape) THEN status := A.WrongKind ELSIF shape.columns # LEN(values[0]) THEN status := A.WrongShape ELSIF shape.rows > LEN(values) THEN status := A.TooSmall END;
+    WHILE (i < shape.rows) & (status = A.Ok) DO status := Read(r, values[i], n); INC(i) END;
+    ignored := Close(r)
+  END;
+  rows := shape.rows
+RETURN status
+END LoadTable;
+END Arrays.Npy.

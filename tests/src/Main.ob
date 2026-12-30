@@ -1,0 +1,12 @@
+MODULE Main;
+(* Without an argument: all that needs nothing from outside. With one: a step of tests/outside.sh. *)
+IMPORT Reading, Damage, Writing, Failing, P := Paper, Process;
+PROCEDURE main(): INTEGER;
+VAR step: STRING;
+BEGIN
+  IF Process.ArgumentCount() > 0 THEN ASSERT(Process.Argument(0, step) = Process.Ok); Failing.Step(step)
+  ELSE P.Enter; Reading.Test; Damage.Test; Writing.Test; Failing.Test; P.Leave
+  END
+RETURN 0
+END main;
+END Main.

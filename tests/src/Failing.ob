@@ -1,0 +1,77 @@
+MODULE Failing;
+(* Writing that fails, and what stands around a file: rights, links and folders. The program can only write, read and look at the status, so
+   tests/outside.sh does the rest: it makes the folders and links, sets the limit for the size of a file, starts the program with the name
+   of a step, and looks at what is left. *)
+IMPORT A := Arrays, V := Arrays.Internal, Arrays.Npy, F := IO.Files, D := IO.Directories, IO;
+
+CONST
+  Path = "f.npy";
+  Count = 4000;   (* numbers of 8 bytes that fit into one block, but not under the limit *)
+
+VAR reals: ARRAY 2 * Count OF REAL; integers: ARRAY 2 * Count OF INTEGER; table: ARRAY 100, 100 OF REAL;
+
+(* Reading and writing one number, 7 *)
+PROCEDURE One(name: STRING): BOOLEAN;
+VAR w: Npy.Writer; one: ARRAY 1 OF REAL; rows, columns, why: INTEGER; known: BOOLEAN;
+BEGIN
+  known := TRUE; reals[0] := 7.0;
+  IF name = "save-one" THEN ASSERT(Npy.Save(Path, reals, 1) = A.Ok)
+  ELSIF name = "load-one" THEN ASSERT((Npy.Load(Path, one, rows, columns) = A.Ok) & (rows = 1) & (one[0] = 7.0))
+  ELSIF name = "discard" THEN ASSERT((Npy.CreateVector(w, Path, A.Real) = A.Ok) & (Npy.Write(w, reals, 1) = A.Ok)); Npy.Discard(w)
+  ELSIF name = "replace" THEN ASSERT((Npy.CreateVector(w, Path, A.Real) = A.Ok) & (Npy.Write(w, reals, 1) = A.Ok) & (Npy.Finish(w) = A.Ok))
+  ELSIF name = "name-taken" THEN
+    (* A folder gets this name in between. Create would refuse one that is there before. *)
+    ASSERT((Npy.CreateVector(w, Path, A.Real) = A.Ok) & (Npy.Write(w, reals, 1) = A.Ok) & (D.Create(Path, why) = IO.Ok));
+    ASSERT(Npy.Finish(w) = A.Failed);                                                 (* the name is taken *)
+    ASSERT((Npy.Finish(w) = A.InvalidState) & (Npy.CreateVector(w, Path, A.Real) = A.Failed))
+  ELSIF name = "refuse-columns" THEN ASSERT(Npy.Create(w, Path, A.Real, 0) = A.InvalidRange)
+  ELSIF name = "refuse-kind" THEN ASSERT(Npy.CreateVector(w, Path, A.Real16) = A.InvalidRange)
+  ELSIF name = "no-right-to-read" THEN ASSERT((Npy.Load(Path, one, rows, columns) = A.Denied) & (rows = 0) & (columns = 0))
+  ELSIF name = "no-right-to-write" THEN ASSERT(Npy.Save("new.npy", reals, 1) = A.Denied)
+  ELSE known := FALSE
+  END
+RETURN known
+END One;
+
+(* Writing more than the system allows *)
+PROCEDURE Limited(name: STRING): BOOLEAN;
+VAR w: Npy.Writer; known: BOOLEAN;
+BEGIN
+  known := TRUE;
+  IF name = "create" THEN
+    ASSERT(Npy.CreateVector(w, Path, A.Real) = A.Failed);                                (* not even the header *)
+    ASSERT((Npy.Finish(w) = A.InvalidState) & (Npy.Write(w, reals, 1) = A.InvalidState))
+  ELSIF name = "write" THEN
+    ASSERT(Npy.CreateVector(w, Path, A.Real) = A.Ok);
+    ASSERT(Npy.Write(w, reals, 2 * Count) = A.Failed);                                (* a block of REALs *)
+    ASSERT((Npy.Write(w, reals, 1) = A.Failed) & (Npy.Write(w, reals, 0) = A.Failed));   (* it does not forget *)
+    ASSERT(Npy.Finish(w) = A.Failed)
+  ELSIF name = "write-integers" THEN
+    ASSERT(Npy.CreateVector(w, Path, A.Integer) = A.Ok);
+    ASSERT(Npy.WriteIntegers(w, integers, 2 * Count) = A.Failed);                     (* a block of INTEGERs *)
+    Npy.Discard(w)
+  ELSIF name = "finish" THEN
+    ASSERT((Npy.CreateVector(w, Path, A.Real) = A.Ok) & (Npy.Write(w, reals, Count) = A.Ok));
+    ASSERT(Npy.Finish(w) = A.Failed);                                                 (* the last block *)
+    ASSERT(Npy.Finish(w) = A.InvalidState)
+  ELSIF name = "save" THEN ASSERT((Npy.Save(Path, reals, Count) = A.Failed) & (Npy.SaveRows(Path, reals, Count, 2) = A.Failed))
+  ELSIF name = "save-integers" THEN ASSERT((Npy.SaveIntegers(Path, integers, Count) = A.Failed) & (Npy.SaveIntegerRows(Path, integers, Count, 2) = A.Failed))
+  ELSIF name = "save-table" THEN ASSERT(Npy.SaveTable(Path, table, 100) = A.Failed)
+  ELSE known := FALSE
+  END
+RETURN known
+END Limited;
+
+PROCEDURE Step*(name: STRING);
+BEGIN ASSERT(One(name) OR Limited(name))                                              (* a step of this name *)
+END Step;
+
+(* A full disk cannot be made here, so only the words for it are looked at. *)
+PROCEDURE Test*;
+BEGIN
+  ASSERT(V.Why(F.StorageFull) = A.StorageFull);
+  ASSERT(V.Why(F.Denied) = A.Denied);
+  ASSERT(V.Why(F.Missing) = A.NotFound);
+  ASSERT((V.Why(F.IsDirectory) = A.Failed) & (V.Why(F.InvalidPath) = A.Failed) & (V.Why(F.TooLarge) = A.Failed) & (V.Why(F.Other) = A.Failed))
+END Test;
+END Failing.

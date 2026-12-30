@@ -1,0 +1,7 @@
+/.observer/
+/observer.*
+/observations/
+/bar.json
+/.gritpack/
+/packages/
+/gritpack.lock

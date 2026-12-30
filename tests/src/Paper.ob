@@ -1,0 +1,98 @@
+MODULE Paper;
+(* A second writer of the format, from its description. It shares nothing with the library: the header is any text, and the numbers are
+   given as bits. *)
+IMPORT B := Bytes, M := Bytes.Managed, Text, F := IO.Files, D := IO.Directories, IO, SYSTEM;
+
+VAR all: ARRAY 4000000 OF BYTE; used: INTEGER; folder: STRING;
+
+PROCEDURE Begin*(version: INTEGER; header: BYTES);
+VAR i, n: INTEGER; start: BYTES;
+BEGIN
+  start := Text.Encode("NUMPY"); all[0] := 93H; FOR i := 0 TO 4 DO all[1 + i] := start[i] END; all[6] := version; all[7] := 0; used := 8; n := LEN(header);
+  FOR i := 1 TO 2 + 2 * ORD(version > 1) DO all[used] := n MOD 256; n := n DIV 256; INC(used) END;
+  FOR i := 0 TO LEN(header) - 1 DO all[used] := header[i]; INC(used) END
+END Begin;
+
+(* The usual header, in the words of NumPy. sizes is such as "(3, 4)". *)
+PROCEDURE Usual*(descr, sizes: STRING; byColumns: BOOLEAN);
+VAR s: STRING;
+BEGIN
+  s := "{'descr': '" + descr + "', 'fortran_order': "; IF byColumns THEN s := s + "True" ELSE s := s + "False" END; s := s + ", 'shape': " + sizes + ", }";
+  WHILE (LEN(s) + 11) MOD 64 # 0 DO s := s + " " END; Begin(1, Text.Encode(s + "\n"))
+END Usual;
+
+PROCEDURE Add*(word, width: INTEGER; big: BOOLEAN);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO width - 1 DO IF big THEN all[used + width - 1 - i] := word MOD 256 ELSE all[used + i] := word MOD 256 END; word := ASR(word, 8) END; INC(used, width)
+END Add;
+
+PROCEDURE Change*(at, value: INTEGER);
+BEGIN all[at] := value MOD 256
+END Change;
+
+PROCEDURE At*(at: INTEGER): INTEGER;
+RETURN all[at]
+END At;
+
+PROCEDURE Used*(): INTEGER;
+RETURN used
+END Used;
+
+PROCEDURE Data*(count: INTEGER): BYTES;
+VAR s: BYTES;
+BEGIN ASSERT(M.Freeze(all, count, s) = M.Ok)
+RETURN s
+END Data;
+
+(* Only the first bytes. A file that is open somewhere is the same one afterwards. *)
+PROCEDURE Short*(path: STRING; count: INTEGER);
+VAR f: F.File; part: B.Range; n: INTEGER;
+BEGIN part.start := 0; part.count := count; ASSERT(F.OpenTruncate(f, path) = IO.Ok); ASSERT(F.WriteAllRange(f, all, part, n) = IO.Ok); ASSERT(F.Close(f) = IO.Ok)
+END Short;
+
+PROCEDURE File*(path: STRING);
+BEGIN Short(path, used)
+END File;
+
+
+(* Whether a file has just these bytes. *)
+PROCEDURE Is*(path: STRING): BOOLEAN;
+VAR data: BYTES; report: F.Report; i: INTEGER; same: BOOLEAN;
+BEGIN
+  ASSERT(F.ReadAll(path, LEN(all), data, report) = IO.Ok); same := LEN(data) = used; i := 0; WHILE same & (i < used) DO same := data[i] = all[i]; INC(i) END
+RETURN same
+END Is;
+
+PROCEDURE Bits*(x: REAL): INTEGER;
+RETURN SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x))
+END Bits;
+
+PROCEDURE Real*(bits: INTEGER): REAL;
+RETURN SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, bits))
+END Real;
+
+(* ---- A folder for the files of a run ---- *)
+
+(* Make a new folder below the one where the program was started. A name that is there already is left alone. *)
+PROCEDURE Enter*;
+VAR i, why: INTEGER;
+BEGIN
+  i := 1; WHILE D.Create("arrays-tests-" + Text.FromInt(i), why) # IO.Ok DO ASSERT(why = D.Exists); INC(i) END;
+  folder := "arrays-tests-" + Text.FromInt(i) + "/"
+END Enter;
+
+(* The path of a file in it. *)
+PROCEDURE In*(name: STRING): STRING;
+RETURN folder + name
+END In;
+
+(* Remove the files that the tests make, and then the folder, which must be empty by then. *)
+PROCEDURE Leave*;
+VAR names: ARRAY 6 OF STRING; i, why, ignored: INTEGER; path: STRING;
+BEGIN
+  names[0] := "t.npy"; names[1] := "d.npy"; names[2] := "w.npy"; names[3] := "b.npy"; names[4] := "s.npy"; names[5] := "e.npy";
+  FOR i := 0 TO LEN(names) - 1 DO ignored := F.Remove(folder + names[i], why) END;
+  ASSERT(Text.Substr(folder, 0, LEN(folder) - 1, path)); ASSERT(D.Remove(path, why) = IO.Ok); folder := ""   (* nothing else is left in it *)
+END Leave;
+END Paper.

@@ -1,0 +1,39 @@
+(** Files of numbers in the format of NumPy, which numpy.save writes and numpy.load reads. Nothing is rounded: a number comes back with all
+    its bits, and one that cannot be given without a loss gives Inexact.
+
+    Load and Save move a whole array. A Reader and a Writer move blocks of rows, for files larger than memory.
+
+    **Python objects are never read.** NumPy can put them into such a file, and they are programs that run when they are loaded. Such a file
+    gives Pickled, and there is no switch for it. Records give Unsupported, also with objects in them. *)
+MODULE Arrays.Npy;
+IMPORT A := Arrays, V := Arrays.Internal, B := Bytes, M := Bytes.Managed, F := IO.Files, IO, Math;
+
+CONST
+  (** The most rows that a file without columns may have. Any other row takes room in the file, and so the file cannot promise too many. *)
+  MaxEmpty* = 1000000;   (* LIMITS.md#empty-rows *)
+
+  Block = 32768;        (* LIMITS.md#block. Every width of a value divides it *)
+  Near = 4;             (* LIMITS.md#block *)
+  Magic = 6;            (* LIMITS.md#fixed-by-the-format *)
+  Largest = 4611686018427387903;   (* LIMITS.md#characters *)
+  Reserved = 128;       (* LIMITS.md#fixed-by-the-format. What the header takes in a new file *)
+
+TYPE
+  (** An open file, or an array in memory. It has a block of 32 KiB, so pass it on with VAR. *)
+  Reader* = RECORD
+    file: F.File; data: BYTES; inFile, open, big: BOOLEAN;
+    shape: A.Shape; start, row: INTEGER;      (* where the numbers begin, and the next row *)
+    width, parts: INTEGER;                    (* bytes of a number, and numbers of a value *)
+    position: INTEGER;                        (* of the file, to seek only if there is need *)
+    block: ARRAY Block OF BYTE; blockAt, blockCount: INTEGER
+  END;
+
+  (** A new file that gets its name at Finish. It has a block of 32 KiB, so pass it on with VAR. *)
+  Writer* = RECORD
+    file: F.File; stage: F.Replacement; open, vector: BOOLEAN;
+    kind, width, columns, rows: INTEGER;      (* columns counts numbers, so two for a complex value *)
+    failed: INTEGER;                          (* what went wrong first *)
+    block: ARRAY Block OF BYTE; used: INTEGER
+  END;
+
+END Arrays.Npy.

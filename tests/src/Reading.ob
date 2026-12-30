@@ -1,0 +1,245 @@
+MODULE Reading;
+(* Files made by Paper, read by the library. *)
+IMPORT A := Arrays, Arrays.Npy, P := Paper, Text, Random;
+
+VAR reals: ARRAY 200000 OF REAL; integers: ARRAY 200000 OF INTEGER;
+
+(* ---- Kinds ---- *)
+
+(* The bits that Read gives for one number of a file, or -1000 - status. *)
+PROCEDURE One(descr: STRING; word, width: INTEGER; big: BOOLEAN): INTEGER;
+VAR r: Npy.Reader; shape: A.Shape; status, n, bits: INTEGER;
+BEGIN
+  P.Usual(descr, "(1,)", FALSE); P.Add(word, width, big); ASSERT(Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok);   (* as a real *)
+  status := Npy.Read(r, reals, n); IF status = A.Ok THEN ASSERT(n = 1); bits := P.Bits(reals[0]) ELSE ASSERT(n = 0); bits := -1000 - status END; ASSERT(Npy.Close(r) = A.Ok)
+RETURN bits
+END One;
+
+PROCEDURE Whole(descr: STRING; word, width: INTEGER; big: BOOLEAN): INTEGER;
+VAR r: Npy.Reader; shape: A.Shape; status, n, x: INTEGER;
+BEGIN
+  P.Usual(descr, "(1,)", FALSE); P.Add(word, width, big); ASSERT(Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok);
+  status := Npy.ReadIntegers(r, integers, n); IF status = A.Ok THEN ASSERT(n = 1); x := integers[0] ELSE x := -1000 - status END; ASSERT(Npy.Close(r) = A.Ok)
+RETURN x
+END Whole;
+
+(* m times 2 to the power k, by multiplying alone. *)
+PROCEDURE Value(m, k: INTEGER): REAL;
+VAR x: REAL;
+BEGIN x := FLT(m); WHILE k > 0 DO x := 2.0 * x; DEC(k) END; WHILE k < 0 DO x := 0.5 * x; INC(k) END
+RETURN x
+END Value;
+
+(* Each number of 16 bits, and those of 32 bits at the borders and at random. *)
+PROCEDURE Short;
+VAR i, e, f, want, got, word: INTEGER; r: Npy.Reader; shape: A.Shape; n: INTEGER; s: Random.State;
+
+  PROCEDURE Wanted(word, fractions, exponents, least: INTEGER): INTEGER;
+  VAR e, f, w: INTEGER;
+  BEGIN
+    f := word MOD LSL(1, fractions); e := word DIV LSL(1, fractions) MOD LSL(1, exponents);
+    IF e = LSL(1, exponents) - 1 THEN w := 7FF0000000000000H + f * LSL(1, 52 - fractions)
+    ELSIF e = 0 THEN w := P.Bits(Value(f, least))
+    ELSE w := P.Bits(Value(f + LSL(1, fractions), least + e - 1))
+    END;
+    IF word DIV LSL(1, fractions + exponents) = 1 THEN w := ORD(BITS(w) + {63}) END
+  RETURN w
+  END Wanted;
+
+BEGIN
+  P.Usual("<f2", "(65536,)", FALSE); FOR i := 0 TO 65535 DO P.Add(i, 2, FALSE) END; ASSERT(Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok);
+  ASSERT((shape.kind = A.Real16) & (Npy.Read(r, reals, n) = A.Ok) & (n = 65536)); FOR i := 0 TO 65535 DO ASSERT(P.Bits(reals[i]) = Wanted(i, 10, 5, -24)) END;   (* every short one *)
+  ASSERT(Npy.Close(r) = A.Ok); Random.Seed(s, 7); P.Usual(">f4", "(100000,)", FALSE);
+  FOR i := 0 TO 99999 DO
+    word := ASR(Random.Next(s), 8) MOD 100000000H; e := i MOD 4; f := word MOD 800000H;
+    IF e = 0 THEN word := f ELSIF e = 1 THEN word := word DIV 80000000H * 80000000H + 7F800000H + f MOD 3 ELSIF e = 2 THEN word := word DIV 800000H * 800000H + f MOD 2 * 7FFFFFH END;
+    integers[i] := word; P.Add(word, 4, TRUE)
+  END;
+  ASSERT((Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok) & (Npy.Read(r, reals, n) = A.Ok) & (n = 100000)); ASSERT(Npy.Close(r) = A.Ok);
+  FOR i := 0 TO 99999 DO want := Wanted(integers[i], 23, 8, -149); got := P.Bits(reals[i]); ASSERT(got = want) END                               (* those of 32 bits *)
+END Short;
+
+PROCEDURE Kinds;
+CONST Least = -9223372036854775807 - 1;
+VAR big: BOOLEAN; order: STRING; k: INTEGER;
+BEGIN
+  FOR k := 0 TO 1 DO
+    big := k = 1; IF big THEN order := ">" ELSE order := "<" END;
+    ASSERT(One(order + "f8", 7FF8000000001234H, 8, big) = 7FF8000000001234H); ASSERT(One(order + "f8", Least, 8, big) = Least);      (* a NaN, and -0 *)
+    ASSERT(One(order + "f8", 7FF0000000000001H, 8, big) = 7FF0000000000001H); ASSERT(One(order + "f8", 3FF8000000000000H, 8, big) = P.Bits(1.5));
+    ASSERT(One(order + "f4", 7F800000H, 4, big) = 7FF0000000000000H); ASSERT(One(order + "f4", 0BFC00000H, 4, big) = P.Bits(-1.5)); ASSERT(One(order + "f2", 03E00H, 2, big) = P.Bits(1.5));
+    ASSERT(One(order + "i8", -3, 8, big) = P.Bits(-3.0)); ASSERT(One(order + "i4", -70000, 4, big) = P.Bits(-70000.0)); ASSERT(One(order + "i2", -300, 2, big) = P.Bits(-300.0));
+    ASSERT(One(order + "u4", -1, 4, big) = P.Bits(4294967295.0)); ASSERT(One(order + "u2", -1, 2, big) = P.Bits(65535.0));
+    ASSERT(Whole(order + "i8", Least, 8, big) = Least); ASSERT(Whole(order + "i4", -70000, 4, big) = -70000); ASSERT(Whole(order + "i2", -300, 2, big) = -300);
+    ASSERT(Whole(order + "u4", -1, 4, big) = 4294967295); ASSERT(Whole(order + "u2", -1, 2, big) = 65535); ASSERT(Whole(order + "u8", 5, 8, big) = 5);
+    ASSERT(Whole(order + "u8", -1, 8, big) = -1000 - A.Inexact); ASSERT(Whole(order + "f8", 0, 8, big) = -1000 - A.WrongKind)
+  END;
+  ASSERT((One("|i1", -5, 1, FALSE) = P.Bits(-5.0)) & (Whole("|i1", -128, 1, FALSE) = -128) & (Whole("|u1", 200, 1, FALSE) = 200) & (Whole("<u1", 200, 1, FALSE) = 200));
+  ASSERT((Whole("|b1", 1, 1, FALSE) = 1) & (One("|b1", 0, 1, FALSE) = 0) & (Whole("|b1", 2, 1, FALSE) = -1000 - A.Corrupt) & (One("|b1", 255, 1, FALSE) = -1000 - A.Corrupt));
+  (* Integers as REAL: just those that a REAL can have. *)
+  ASSERT(One("<i8", 9007199254740992, 8, FALSE) = P.Bits(9007199254740992.0)); ASSERT(One("<i8", 9007199254740993, 8, FALSE) = -1000 - A.Inexact);
+  ASSERT(One("<i8", -9007199254740993, 8, FALSE) = -1000 - A.Inexact); ASSERT(One("<i8", 9007199254740994, 8, FALSE) = P.Bits(9007199254740994.0));
+  ASSERT(One("<i8", Least, 8, FALSE) = P.Bits(-9223372036854775808.0)); ASSERT(One("<i8", 9223372036854775807, 8, FALSE) = -1000 - A.Inexact);
+  ASSERT(One("<u8", Least, 8, FALSE) = P.Bits(9223372036854775808.0)); ASSERT(One("<u8", -1, 8, FALSE) = -1000 - A.Inexact);
+  ASSERT(One("<u8", Least + 1, 8, FALSE) = -1000 - A.Inexact); ASSERT(One("<u8", Least + 1024, 8, FALSE) = -1000 - A.Inexact); ASSERT(One("<u8", Least + 2048, 8, FALSE) = P.Bits(9223372036854777856.0));
+  ASSERT(One("<u8", -2048, 8, FALSE) = P.Bits(18446744073709549568.0)); ASSERT(One("<u8", -1024, 8, FALSE) = -1000 - A.Inexact)
+END Kinds;
+
+(* ---- Shapes ---- *)
+
+(* A file with up to four dimensions, in either order. The value at an index has the index in its digits. *)
+PROCEDURE Table(byColumns, big: BOOLEAN; s0, s1, s2, s3, dimensions: INTEGER; descr: STRING; width: INTEGER);
+VAR size, at: ARRAY 4 OF INTEGER; i, k, d, all, word: INTEGER; text: STRING;
+BEGIN
+  size[0] := s0; size[1] := s1; size[2] := s2; size[3] := s3; all := 1; text := "("; FOR d := 0 TO 3 DO at[d] := 0 END;
+  FOR d := 0 TO dimensions - 1 DO all := all * size[d]; text := text + Text.FromInt(size[d]); IF (d = 0) OR (d < dimensions - 1) THEN text := text + ", " END END;
+  P.Usual(descr, text + ")", byColumns);
+  FOR i := 1 TO all DO
+    word := 0; FOR d := 0 TO dimensions - 1 DO word := word * 100 + at[d] + 1 END;
+    FOR k := 0 TO ORD(descr[1] = "c") DO
+      IF (descr[1] = "f") OR (descr[1] = "c") THEN P.Add(P.Bits(FLT(word + k * 1000000000)), 8, big) ELSE P.Add(word, width, big) END
+    END;
+    IF byColumns THEN d := 0; WHILE (d < dimensions) & (at[d] = size[d] - 1) DO at[d] := 0; INC(d) END ELSE d := dimensions - 1; WHILE (d >= 0) & (at[d] = size[d] - 1) DO at[d] := 0; DEC(d) END END;
+    IF (d >= 0) & (d < dimensions) THEN INC(at[d]) END
+  END
+END Table;
+
+(* What must stand at place c of row i. *)
+PROCEDURE Wanted(shape: A.Shape; i, c: INTEGER): INTEGER;
+VAR d, w, power: INTEGER;
+BEGIN
+  w := 0; power := 1; FOR d := shape.dimensions - 1 TO 1 BY -1 DO INC(w, (c MOD shape.size[d] + 1) * power); c := c DIV shape.size[d]; power := power * 100 END;
+  IF shape.dimensions > 0 THEN INC(w, (i + 1) * power) END
+RETURN w
+END Wanted;
+
+(* Read all of it, up to 7000 numbers at a time, and once more from a row in the middle. *)
+PROCEDURE Follow;
+VAR r: Npy.Reader; shape: A.Shape; round, row, n, i, c, status, v: INTEGER; small: ARRAY 7000 OF REAL; whole: ARRAY 7000 OF INTEGER; fractions: BOOLEAN;
+BEGIN
+  P.File(P.In("t.npy")); ASSERT(Npy.Open(r, P.In("t.npy"), shape) = A.Ok); fractions := shape.kind <= A.Complex32;
+  FOR round := 0 TO 1 DO
+    row := round * (shape.rows DIV 2); ASSERT(Npy.Seek(r, row) = A.Ok);
+    REPEAT
+      IF fractions THEN status := Npy.Read(r, small, n) ELSE status := Npy.ReadIntegers(r, whole, n) END;
+      IF status = A.Ok THEN
+        ASSERT((n > 0) & ((n = shape.rows - row) OR (n = 7000 DIV shape.columns)));
+        FOR i := 0 TO n - 1 DO FOR c := 0 TO shape.columns - 1 DO
+          IF ~fractions THEN v := whole[i * shape.columns + c] - Wanted(shape, row + i, c)
+          ELSIF shape.kind = A.Complex THEN v := FLOOR(small[i * shape.columns + c]) - Wanted(shape, row + i, c DIV 2) - c MOD 2 * 1000000000
+          ELSE v := FLOOR(small[i * shape.columns + c]) - Wanted(shape, row + i, c)
+          END;
+          ASSERT(v = 0)                                                                                                                (* each number at its place *)
+        END END;
+        INC(row, n)
+      END
+    UNTIL status # A.Ok;
+    ASSERT((status = A.End) & (n = 0) & (row = shape.rows))
+  END;
+  ASSERT((Npy.Seek(r, -1) = A.InvalidRange) & (Npy.Seek(r, shape.rows + 1) = A.InvalidRange) & (Npy.Close(r) = A.Ok) & (Npy.Close(r) = A.InvalidState) & (Npy.Seek(r, 0) = A.InvalidState))
+END Follow;
+
+PROCEDURE Shapes;
+VAR k: INTEGER; byColumns: BOOLEAN; r: Npy.Reader; shape: A.Shape; n, rows, columns: INTEGER; tiny: ARRAY 3 OF REAL; table: ARRAY 3, 4 OF REAL; narrow: ARRAY 3, 5 OF REAL; low: ARRAY 2, 4 OF REAL; pairs: ARRAY 3, 2 OF REAL; never: Npy.Reader;
+BEGIN
+  ASSERT((Npy.Read(never, tiny, n) = A.InvalidState) & (n = 0) & (Npy.ReadIntegers(never, integers, n) = A.InvalidState) & (Npy.Close(never) = A.InvalidState));   (* never opened *)
+  FOR k := 0 TO 3 DO
+    byColumns := ODD(k); Table(byColumns, FALSE, 2, 60, 50, 1, 3, "<f8", 8); Follow; Table(byColumns, FALSE, 9000, 3, 1, 1, 2, "<i4", 4); Follow;
+ Table(byColumns, k > 1, 3, 4, 1, 1, 2, "<f8", 8); IF k > 1 THEN Table(byColumns, TRUE, 3, 4, 1, 1, 2, ">f8", 8) END; Follow;
+    Table(byColumns, FALSE, 99, 90, 1, 1, 2, "<i4", 4); Follow; Table(byColumns, FALSE, 5, 4, 3, 2, 4, "<i8", 8); Follow; Table(byColumns, TRUE, 7, 3, 5, 1, 3, ">c16", 16); Follow;
+    Table(byColumns, TRUE, 90, 80, 2, 1, 3, ">f8", 8); Follow; Table(byColumns, FALSE, 50, 1, 1, 1, 1, "<f8", 8); Follow; Table(byColumns, FALSE, 1, 1, 1, 1, 0, "<i8", 8); Follow
+  END;
+  Table(TRUE, FALSE, 2, 3, 5, 1, 3, "<c16", 16); ASSERT(Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok);
+  ASSERT((shape.kind = A.Complex) & (shape.rows = 2) & (shape.columns = 30) & (shape.dimensions = 3) & (shape.size[0] = 2) & (shape.size[1] = 3) & (shape.size[2] = 5) & shape.byColumns);
+  ASSERT((Npy.Read(r, tiny, n) = A.TooSmall) & (n = 0) & (Npy.OpenBytes(r, P.Data(1), shape) = A.InvalidState) & (Npy.Open(r, P.In("t.npy"), shape) = A.InvalidState) & (Npy.Close(r) = A.Ok));
+  (* A single number without a dimension, and arrays without a number *)
+  P.Usual("<f8", "()", FALSE); P.Add(P.Bits(2.5), 8, FALSE); P.File(P.In("t.npy")); ASSERT((Npy.Load(P.In("t.npy"), reals, rows, columns) = A.Ok) & (rows = 1) & (columns = 1) & (reals[0] = 2.5));
+  P.Usual("<f8", "(0,)", FALSE); P.File(P.In("t.npy")); ASSERT((Npy.Load(P.In("t.npy"), reals, rows, columns) = A.Ok) & (rows = 0) & (columns = 1));
+  P.Usual("<f8", "(0, 5)", TRUE); P.File(P.In("t.npy")); ASSERT((Npy.Load(P.In("t.npy"), reals, rows, columns) = A.Ok) & (rows = 0) & (columns = 5));
+  P.Usual("<i8", "(5, 0)", TRUE); P.File(P.In("t.npy")); ASSERT((Npy.LoadIntegers(P.In("t.npy"), integers, rows, columns) = A.Ok) & (rows = 5) & (columns = 0));
+  P.Usual("<i8", "(1000000, 0)", FALSE); P.File(P.In("t.npy")); ASSERT((Npy.LoadIntegers(P.In("t.npy"), integers, rows, columns) = A.Ok) & (rows = 1000000) & (columns = 0));
+  P.Usual("<i8", "(1000001, 0)", FALSE); P.File(P.In("t.npy")); ASSERT((Npy.LoadIntegers(P.In("t.npy"), integers, rows, columns) = A.TooLarge) & (rows = 0) & (columns = 0));   (* rows without end *)
+  P.Usual("<f8", "(9223372036854775807, 0, 3)", TRUE); P.File(P.In("t.npy")); ASSERT(Npy.Load(P.In("t.npy"), reals, rows, columns) = A.TooLarge);
+  Table(FALSE, FALSE, 3, 1, 1, 1, 2, "<c16", 16); P.File(P.In("t.npy")); ASSERT((Npy.Load(P.In("t.npy"), reals, rows, columns) = A.WrongKind) & (Npy.LoadTable(P.In("t.npy"), pairs, rows) = A.WrongKind));   (* no pairs of columns *)
+  (* Too small an array: the caller hears what is needed. *)
+  Table(TRUE, FALSE, 3, 4, 1, 1, 2, "<f8", 8); P.File(P.In("t.npy")); ASSERT((Npy.Load(P.In("t.npy"), tiny, rows, columns) = A.TooSmall) & (rows = 3) & (columns = 4));
+  ASSERT((Npy.LoadTable(P.In("t.npy"), table, rows) = A.Ok) & (rows = 3) & (table[0, 0] = 101.0) & (table[2, 3] = 304.0) & (table[1, 0] = 201.0));
+  ASSERT((Npy.LoadTable(P.In("t.npy"), narrow, rows) = A.WrongShape) & (Npy.LoadTable(P.In("t.npy"), low, rows) = A.TooSmall) & (rows = 3) & (Npy.LoadIntegers(P.In("t.npy"), integers, rows, columns) = A.WrongKind))
+END Shapes;
+
+(* An array of just the size of the file, for each of the calls. *)
+PROCEDURE Fitting;
+VAR rows, columns, n: INTEGER; twelve: ARRAY 12 OF REAL; eleven: ARRAY 11 OF REAL; whole: ARRAY 12 OF INTEGER; table: ARRAY 3, 4 OF REAL; r: Npy.Reader; shape: A.Shape;
+BEGIN
+  Table(FALSE, FALSE, 3, 4, 1, 1, 2, "<f8", 8); P.File(P.In("t.npy")); ASSERT((Npy.Load(P.In("t.npy"), twelve, rows, columns) = A.Ok) & (rows = 3) & (columns = 4) & (twelve[11] = 304.0));   (* it just fits *)
+  ASSERT((Npy.LoadTable(P.In("t.npy"), table, rows) = A.Ok) & (table[2, 3] = 304.0)); ASSERT((Npy.Load(P.In("t.npy"), eleven, rows, columns) = A.TooSmall) & (rows = 3) & (columns = 4));
+  ASSERT((Npy.Open(r, P.In("t.npy"), shape) = A.Ok) & (Npy.Read(r, twelve, n) = A.Ok) & (n = 3) & (Npy.Close(r) = A.Ok));
+  Table(FALSE, FALSE, 3, 4, 1, 1, 2, "<i8", 8); P.File(P.In("t.npy")); ASSERT((Npy.LoadIntegers(P.In("t.npy"), whole, rows, columns) = A.Ok) & (whole[11] = 304));
+  Table(FALSE, FALSE, 13, 1, 1, 1, 2, "<f8", 8); P.File(P.In("t.npy")); ASSERT((Npy.LoadIntegers(P.In("t.npy"), whole, rows, columns) = A.WrongKind) & (rows = 13));   (* a larger array would not help *)
+  P.Usual("<c8", "(3, 1)", FALSE); FOR n := 1 TO 6 DO P.Add(3F800000H, 4, FALSE) END; P.File(P.In("t.npy"));
+  ASSERT((Npy.Load(P.In("t.npy"), twelve, rows, columns) = A.WrongKind) & (rows = 3) & (columns = 2));                                                  (* nor pairs of 32 bits *)
+  ASSERT((Npy.LoadTable(P.In("t.npy"), table, rows) = A.WrongKind) & (Npy.LoadIntegers(P.In("t.npy"), whole, rows, columns) = A.WrongKind))
+END Fitting;
+
+PROCEDURE Empty(shape: A.Shape): BOOLEAN;
+VAR i: INTEGER; empty: BOOLEAN;
+BEGIN
+  empty := (shape.kind = 0) & (shape.rows = 0) & (shape.columns = 0) & (shape.dimensions = 0) & ~shape.byColumns; FOR i := 0 TO A.MaxDimensions - 1 DO empty := empty & (shape.size[i] = 0) END
+RETURN empty
+END Empty;
+
+(* The outputs have a meaning after every failure too, and none is left from an earlier call. *)
+PROCEDURE Outputs;
+VAR r: Npy.Reader; shape, old: A.Shape; rows, columns, n: INTEGER; two: ARRAY 2 OF REAL; whole: ARRAY 6 OF INTEGER; table: ARRAY 2, 2 OF REAL;
+BEGIN
+  Table(TRUE, FALSE, 2, 3, 1, 1, 2, "<i8", 8); P.File(P.In("t.npy")); ASSERT(Npy.Open(r, P.In("t.npy"), old) = A.Ok);
+  shape := old; ASSERT((Npy.Open(r, P.In("t.npy"), shape) = A.InvalidState) & Empty(shape)); shape := old; ASSERT((Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.InvalidState) & Empty(shape));   (* open already *)
+  n := 9; ASSERT((Npy.Read(r, two, n) = A.TooSmall) & (n = 0)); ASSERT((Npy.ReadIntegers(r, whole, whole[0]) = A.Ok) & (whole[0] = 2) & (whole[5] = 203));                                    (* rows in the array itself *)
+  n := 9; ASSERT((Npy.Read(r, two, n) = A.End) & (n = 0) & (Npy.Close(r) = A.Ok)); n := 9; ASSERT((Npy.ReadIntegers(r, whole, n) = A.InvalidState) & (n = 0));
+  shape := old; ASSERT((Npy.Open(r, P.In("none.npy"), shape) = A.NotFound) & Empty(shape));                                                               (* no such file *)
+  shape := old; ASSERT((Npy.OpenBytes(r, P.Data(P.Used() - 1), shape) = A.Truncated) & Empty(shape));                                               (* cut *)
+  P.Short(P.In("t.npy"), P.Used() - 1); shape := old; ASSERT((Npy.Open(r, P.In("t.npy"), shape) = A.Truncated) & Empty(shape));                                 (* cut on the disk *)
+  rows := 7; columns := 8; ASSERT((Npy.Load(P.In("t.npy"), two, rows, columns) = A.Truncated) & (rows = 0) & (columns = 0));                              (* nothing is told *)
+  rows := 7; ASSERT((Npy.LoadTable(P.In("none.npy"), table, rows) = A.NotFound) & (rows = 0));                                                     (* no rows of a table *)
+  rows := 7; columns := 8; ASSERT((Npy.LoadIntegers(P.In("none.npy"), whole, rows, columns) = A.NotFound) & (rows = 0) & (columns = 0));
+  (* Sizes of the file before are gone. *)
+  P.Usual("<f8", "()", FALSE); P.Add(0, 8, FALSE); ASSERT((Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok) & (shape.size[0] = 0) & (shape.size[1] = 0) & (Npy.Close(r) = A.Ok));       (* no old sizes *)
+  (* One variable for both sizes: it has the columns, and the check of the room is right all the same. *)
+  Table(FALSE, FALSE, 3, 1, 1, 1, 2, "<f8", 8); P.File(P.In("t.npy")); ASSERT(Npy.Load(P.In("t.npy"), two, n, n) = A.TooSmall)
+END Outputs;
+
+(* A number that cannot be given ends the rows before it, in either order. *)
+PROCEDURE Stopped;
+VAR k, i, n, rows, columns: INTEGER; r: Npy.Reader; shape: A.Shape;
+BEGIN
+  FOR k := 0 TO 1 DO
+    P.Usual("<i8", "(4, 3)", k = 1);
+    FOR i := 0 TO 11 DO IF (k = 0) & (i = 7) OR (k = 1) & (i = 6) THEN P.Add(9007199254740993, 8, FALSE) ELSE P.Add(i, 8, FALSE) END END;   (* row 2 both times *)
+    ASSERT(Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok); ASSERT((Npy.Read(r, reals, n) = A.Ok) & (n = 2)); ASSERT((Npy.Read(r, reals, n) = A.Inexact) & (n = 0));
+    ASSERT((Npy.ReadIntegers(r, integers, n) = A.Ok) & (n = 2)); ASSERT(Npy.Close(r) = A.Ok);                                                     (* there it goes on *)
+    P.File(P.In("t.npy")); ASSERT((Npy.Load(P.In("t.npy"), reals, rows, columns) = A.Inexact) & (rows = 4) & (columns = 3));
+    (* Two such numbers, in the rows 2 and 5: the first one counts. By columns they stand in different columns. *)
+    P.Usual("<i8", "(6, 2)", k = 1); FOR i := 0 TO 11 DO IF (k = 0) & ((i = 4) OR (i = 11)) OR (k = 1) & ((i = 2) OR (i = 11)) THEN P.Add(9007199254740993, 8, FALSE) ELSE P.Add(i, 8, FALSE) END END;
+    ASSERT(Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok); ASSERT((Npy.Read(r, reals, n) = A.Ok) & (n = 2)); ASSERT((Npy.Read(r, reals, n) = A.Inexact) & (n = 0));   (* not five rows *)
+    ASSERT((Npy.Seek(r, 3) = A.Ok) & (Npy.Read(r, reals, n) = A.Ok) & (n = 2)); ASSERT((Npy.Read(r, reals, n) = A.Inexact) & (n = 0)); ASSERT(Npy.Close(r) = A.Ok)
+  END
+END Stopped;
+
+(* A file is cut while it is open, and then it is whole again. What was read before the failure must not be taken for what comes after it. *)
+PROCEDURE Cut;
+CONST Rows = 4096;   (* of 8 bytes: one block *)
+VAR r: Npy.Reader; shape: A.Shape; k, i, n: INTEGER; values: ARRAY Rows OF INTEGER;
+BEGIN
+  P.Usual("<i8", "(16384,)", FALSE); FOR i := 0 TO 4 * Rows - 1 DO P.Add(i, 8, FALSE) END; P.File(P.In("t.npy"));
+  FOR k := 1 TO 2 DO
+    ASSERT(Npy.Open(r, P.In("t.npy"), shape) = A.Ok); ASSERT((Npy.ReadIntegers(r, values, n) = A.Ok) & (n = Rows) & (values[Rows - 1] = Rows - 1));
+    P.Short(P.In("t.npy"), P.Used() - 8 * (3 * Rows - 100)); ASSERT((Npy.ReadIntegers(r, values, n) = A.Truncated) & (n = 0)); P.File(P.In("t.npy"));
+    ASSERT(Npy.Seek(r, k * Rows) = A.Ok); ASSERT((Npy.ReadIntegers(r, values, n) = A.Ok) & (n = Rows)); FOR i := 0 TO Rows - 1 DO ASSERT(values[i] = k * Rows + i) END;   (* read anew *)
+    ASSERT(Npy.Close(r) = A.Ok)
+  END
+END Cut;
+
+PROCEDURE Test*;
+BEGIN Kinds; Short; Shapes; Fitting; Outputs; Stopped; Cut
+END Test;
+END Reading.

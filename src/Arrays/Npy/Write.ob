@@ -1,0 +1,163 @@
+MODULE Arrays.Npy;
+IMPORT A := Arrays, V := Arrays.Internal, B := Bytes, F := IO.Files, IO;
+
+PROCEDURE Send(VAR w: Writer; data: ARRAY OF BYTE; count: INTEGER);
+VAR part: B.Range; n: INTEGER;
+BEGIN
+  part.start := 0; part.count := count;
+  IF w.failed = A.Ok THEN IF F.WriteAllRange(w.file, data, part, n) # IO.Ok THEN w.failed := V.Why(F.Reason(w.file)) END END
+END Send;
+
+(** Drop the file. What was under the path stays. It does nothing to a Writer that is not open, so it can stand in a DEFER. *)
+PROCEDURE Discard*(VAR w: Writer);
+VAR report: F.Report; ignored: INTEGER;
+BEGIN IF w.open THEN w.open := FALSE; ignored := F.CancelReplace(w.stage, report) END
+END Discard;
+
+(* A file with one dimension or with two. The header is written with no rows yet, to keep its place. *)
+PROCEDURE Start(VAR w: Writer; path: STRING; kind, columns: INTEGER; vector: BOOLEAN): INTEGER;
+VAR status, parts: INTEGER; report: F.Report; head: ARRAY Reserved OF BYTE;
+BEGIN
+  IF w.open THEN status := A.InvalidState
+  ELSIF (V.Width(kind, parts) = 0) OR (kind = A.Real16) OR (columns < 0) OR (columns > Largest) THEN status := A.InvalidRange
+  ELSIF F.BeginReplace(w.stage, w.file, path, report) # IO.Ok THEN status := V.Why(report.reason)
+  ELSE
+    w.open := TRUE; w.vector := vector; w.kind := kind; w.width := V.Width(kind, parts); w.columns := columns * parts; w.rows := 0; w.used := 0; w.failed := A.Ok;
+    Header(kind, 0, columns, vector, head); Send(w, head, LEN(head)); status := w.failed; IF status # A.Ok THEN Discard(w) END
+  END
+RETURN status
+END Start;
+
+(** Begin a file with two dimensions, (rows, columns). `kind` is what stands in it: Real or Integer to keep every bit, or a shorter one such as
+    Real32, which rounds. `columns` is how many values a row has. Fewer than 1 give InvalidRange: for a file with one dimension take
+    CreateVector, and for rows without a value, (n, 0), SaveRows. The rows are counted at the end.
+
+    Nothing is to be seen under `path` before Finish. A Writer that was opened needs Finish or Discard. *)
+PROCEDURE Create*(VAR w: Writer; path: STRING; kind, columns: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN IF ~w.open & (columns < 1) THEN status := A.InvalidRange ELSE status := Start(w, path, kind, columns, FALSE) END
+RETURN status
+END Create;
+
+(** Begin a file with one dimension, (n,), as Save writes it. Each row is one value. All else is as with Create. *)
+PROCEDURE CreateVector*(VAR w: Writer; path: STRING; kind: INTEGER): INTEGER;
+RETURN Start(w, path, kind, 1, TRUE)
+END CreateVector;
+
+PROCEDURE Put(VAR w: Writer; word: INTEGER);
+BEGIN
+  IF w.used = Block THEN Send(w, w.block, w.used); w.used := 0 END;
+  V.Store(w.block, w.used, w.width, word); INC(w.used, w.width)
+END Put;
+
+(* Whether so many rows may be written now. Rows without columns come only from SaveRows and SaveIntegerRows, all at once: Create refuses
+   them. *)
+PROCEDURE Ready(w: Writer; isReal: BOOLEAN; rows, room: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~w.open THEN status := A.InvalidState
+  ELSIF V.IsReal(w.kind) # isReal THEN status := A.WrongKind
+  ELSIF (rows < 0) OR (w.columns > 0) & (rows > room DIV w.columns) OR (w.columns = 0) & (rows > MaxEmpty) THEN status := A.InvalidRange
+  ELSE status := w.failed
+  END
+RETURN status
+END Ready;
+
+(** Add rows, which lie in `values` as Read gives them. The kind must be one with fractions, or it is WrongKind. Real32 and Complex32 round to
+    the nearest number, and Inexact means that one is too large for them. On any failure nothing was added. After StorageFull or Failed the file
+    cannot be finished any more. *)
+PROCEDURE Write*(VAR w: Writer; values: ARRAY OF REAL; rows: INTEGER): INTEGER;
+VAR status, i, word: INTEGER;
+BEGIN
+  status := Ready(w, TRUE, rows, LEN(values));
+  IF (status = A.Ok) & (w.width < 8) THEN FOR i := 0 TO rows * w.columns - 1 DO IF ~V.FromReal(w.kind, values[i], word) THEN status := A.Inexact END END END;   (* LIMITS.md#a-byte *)
+  IF status = A.Ok THEN
+    FOR i := 0 TO rows * w.columns - 1 DO ASSERT(V.FromReal(w.kind, values[i], word)); Put(w, word) END;
+    INC(w.rows, rows); status := w.failed
+  END
+RETURN status
+END Write;
+
+(** The same for INTEGERs and a kind without fractions. Inexact if one does not fit into the kind, such as 300 into Unsigned8. *)
+PROCEDURE WriteIntegers*(VAR w: Writer; values: ARRAY OF INTEGER; rows: INTEGER): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  status := Ready(w, FALSE, rows, LEN(values));
+  IF status = A.Ok THEN FOR i := 0 TO rows * w.columns - 1 DO IF ~V.Fits(w.kind, values[i]) THEN status := A.Inexact END END END;
+  IF status = A.Ok THEN FOR i := 0 TO rows * w.columns - 1 DO Put(w, values[i]) END; INC(w.rows, rows); status := w.failed END
+RETURN status
+END WriteIntegers;
+
+(** Write the header and give the file its name. Another program sees the old file or the new one, never a part, and after a failure the old
+    one is still there. The Writer is closed in either case.
+
+    The new file can be read and written only by its owner (mode 0600), whatever the rights of the old one were. If the path is a symbolic link,
+    the link is replaced by the file. It is not promised to be on the disk if the power fails at once. *)
+PROCEDURE Finish*(VAR w: Writer): INTEGER;
+VAR status, parts: INTEGER; report: F.Report; head: ARRAY Reserved OF BYTE;
+BEGIN
+  IF ~w.open THEN status := A.InvalidState
+  ELSE
+    Send(w, w.block, w.used); w.used := 0; ASSERT(V.Width(w.kind, parts) > 0);
+    Header(w.kind, w.rows, w.columns DIV parts, w.vector, head);
+    IF w.failed = A.Ok THEN IF F.Seek(w.file, 0) = IO.Ok THEN Send(w, head, LEN(head)) ELSE w.failed := V.Why(F.Reason(w.file)) END END;
+    status := w.failed;
+    IF status # A.Ok THEN Discard(w)
+    ELSE w.open := FALSE; IF F.FinishReplace(w.stage, report) # IO.Ok THEN status := V.Why(report.reason) END
+    END
+  END
+RETURN status
+END Finish;
+
+(* ---- Whole files ---- *)
+
+PROCEDURE SaveFrom(path: STRING; vector: BOOLEAN; values: ARRAY OF REAL; rows, columns: INTEGER): INTEGER;
+VAR w: Writer; status: INTEGER;
+BEGIN
+  status := Start(w, path, A.Real, columns, vector);
+  IF status = A.Ok THEN status := Write(w, values, rows); IF status = A.Ok THEN status := Finish(w) ELSE Discard(w) END END
+RETURN status
+END SaveFrom;
+
+PROCEDURE SaveIntegersFrom(path: STRING; vector: BOOLEAN; values: ARRAY OF INTEGER; rows, columns: INTEGER): INTEGER;
+VAR w: Writer; status: INTEGER;
+BEGIN
+  status := Start(w, path, A.Integer, columns, vector);
+  IF status = A.Ok THEN status := WriteIntegers(w, values, rows); IF status = A.Ok THEN status := Finish(w) ELSE Discard(w) END END
+RETURN status
+END SaveIntegersFrom;
+
+(** Write the first `count` numbers as a file with one dimension, which NumPy shows as (count,). For a column of a table, (count, 1), take SaveRows
+    with one column. It replaces a file as Finish does. *)
+PROCEDURE Save*(path: STRING; values: ARRAY OF REAL; count: INTEGER): INTEGER;
+RETURN SaveFrom(path, TRUE, values, count, 1)
+END Save;
+
+(** The same for INTEGERs. *)
+PROCEDURE SaveIntegers*(path: STRING; values: ARRAY OF INTEGER; count: INTEGER): INTEGER;
+RETURN SaveIntegersFrom(path, TRUE, values, count, 1)
+END SaveIntegers;
+
+(** Write a file with two dimensions: the number c of row i is `values[i * columns + c]`. With 0 columns it is (rows, 0): rows without a value,
+    at most MaxEmpty of them. *)
+PROCEDURE SaveRows*(path: STRING; values: ARRAY OF REAL; rows, columns: INTEGER): INTEGER;
+RETURN SaveFrom(path, FALSE, values, rows, columns)
+END SaveRows;
+
+(** The same for INTEGERs. *)
+PROCEDURE SaveIntegerRows*(path: STRING; values: ARRAY OF INTEGER; rows, columns: INTEGER): INTEGER;
+RETURN SaveIntegersFrom(path, FALSE, values, rows, columns)
+END SaveIntegerRows;
+
+(** Write the first `rows` rows of a table as a file with two dimensions. *)
+PROCEDURE SaveTable*(path: STRING; values: ARRAY OF ARRAY OF REAL; rows: INTEGER): INTEGER;
+VAR w: Writer; status, i: INTEGER;
+BEGIN
+  IF (rows < 0) OR (rows > LEN(values)) THEN status := A.InvalidRange
+  ELSE
+    status := Start(w, path, A.Real, LEN(values[0]), FALSE); i := 0; WHILE (i < rows) & (status = A.Ok) DO status := Write(w, values[i], 1); INC(i) END;
+    IF status = A.Ok THEN status := Finish(w) ELSE Discard(w) END
+  END
+RETURN status
+END SaveTable;
+END Arrays.Npy.

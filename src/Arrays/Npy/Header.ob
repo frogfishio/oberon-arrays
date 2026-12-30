@@ -1,0 +1,176 @@
+MODULE Arrays.Npy;
+IMPORT A := Arrays, Text, Math;
+
+(* The header: six fixed bytes, two for the version, the length of the text, and a line of text such as
+
+     {'descr': '<f8', 'fortran_order': False, 'shape': (3, 4), }
+
+   It is written in Python. Only this one form is read, with any order of the keys and with blanks anywhere between the words. *)
+
+CONST
+  Longest = 65535;                      (* LIMITS.md#header *)
+  First = 147; Name = "NUMPY"::bytes;   (* LIMITS.md#fixed-by-the-format *)
+
+TYPE Line = RECORD text: ARRAY Longest OF BYTE; at, count, status: INTEGER END;
+
+PROCEDURE Stop(VAR l: Line; status: INTEGER);
+BEGIN IF l.status = A.Ok THEN l.status := status END
+END Stop;
+
+(* The next character that is not blank, 0 at the end. A byte 0 is none that belongs here, and gives 1, which is none either.
+
+   A carriage return is not blank here, though Python takes it for the end of a line. NumPy writes none. One in a header says that the file was
+   copied as text, with other ends of lines. That also changes each number in which the byte 10 occurs, and nothing else need show it. *)
+PROCEDURE Peek(VAR l: Line): INTEGER;
+VAR c: INTEGER;
+BEGIN
+  WHILE (l.at < l.count) & ((l.text[l.at] = ORD(" ")) OR (l.text[l.at] = ORD("\n")) OR (l.text[l.at] = ORD("\t"))) DO INC(l.at) END;
+  IF l.at < l.count THEN c := Math.Max(l.text[l.at], 1) ELSE c := 0 END
+RETURN c
+END Peek;
+
+PROCEDURE Skips(VAR l: Line; ch: CHAR): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN found := (l.status = A.Ok) & (Peek(l) = ORD(ch)); IF found THEN INC(l.at) END
+RETURN found
+END Skips;
+
+PROCEDURE Expect(VAR l: Line; ch: CHAR);
+BEGIN IF ~Skips(l, ch) THEN Stop(l, A.Corrupt) END
+END Expect;
+
+(* The characters up to `stop`, which is passed. A name with a backslash or with other letters than ASCII is none of those we know. *)
+PROCEDURE Quoted(VAR l: Line): STRING;
+VAR s: STRING; quote: INTEGER;
+BEGIN
+  quote := Peek(l);
+  IF (quote # ORD("'")) & (quote # 34) THEN Stop(l, A.Corrupt)   (* LIMITS.md#characters *)
+  ELSE
+    INC(l.at);
+    WHILE (l.at < l.count) & (l.text[l.at] # quote) & (LEN(s) < 32) DO s := s + STR(CHR(l.text[l.at])); INC(l.at) END;   (* LIMITS.md#characters *)
+    IF (l.at < l.count) & (l.text[l.at] = quote) THEN INC(l.at) ELSE Stop(l, A.Corrupt) END
+  END
+RETURN s
+END Quoted;
+
+PROCEDURE Word(VAR l: Line): STRING;
+VAR s: STRING; c: INTEGER;
+BEGIN
+  c := Peek(l);
+  WHILE (LEN(s) < 8) & (l.at < l.count) & (l.text[l.at] >= ORD("A")) & (l.text[l.at] <= ORD("z")) DO s := s + STR(CHR(l.text[l.at])); INC(l.at) END   (* LIMITS.md#characters *)
+RETURN s
+END Word;
+
+(* An integer without a sign. Python 2 wrote an L behind some. *)
+PROCEDURE Size(VAR l: Line): INTEGER;
+VAR n, d, first: INTEGER;
+BEGIN
+  n := 0; d := Peek(l); first := l.at;
+  WHILE (l.at < l.count) & (l.text[l.at] >= ORD("0")) & (l.text[l.at] <= ORD("9")) DO
+    d := l.text[l.at] - ORD("0"); INC(l.at);
+    IF n > (9223372036854775807 - d) DIV 10 THEN Stop(l, A.TooLarge) ELSE n := n * 10 + d END   (* LIMITS.md#characters *)
+  END;
+  IF l.at = first THEN Stop(l, A.Corrupt) ELSIF (l.at < l.count) & (l.text[l.at] = ORD("L")) THEN INC(l.at) END
+RETURN n
+END Size;
+
+(* The kind of a text such as <f8: the order of the bytes, a letter, and how many bytes. *)
+PROCEDURE KindOf(s: STRING; VAR big: BOOLEAN; VAR status: INTEGER): INTEGER;
+VAR kind: INTEGER; rest: STRING;
+BEGIN
+  kind := 0; status := A.Ok;
+  IF LEN(s) > 1 THEN ASSERT(Text.Substr(s, 1, LEN(s) - 1, rest)) END;
+  IF rest = "f8" THEN kind := A.Real ELSIF rest = "f4" THEN kind := A.Real32 ELSIF rest = "f2" THEN kind := A.Real16
+  ELSIF rest = "c16" THEN kind := A.Complex ELSIF rest = "c8" THEN kind := A.Complex32
+  ELSIF rest = "i8" THEN kind := A.Integer ELSIF rest = "i4" THEN kind := A.Int32 ELSIF rest = "i2" THEN kind := A.Int16 ELSIF rest = "i1" THEN kind := A.Int8
+  ELSIF rest = "u8" THEN kind := A.Unsigned64 ELSIF rest = "u4" THEN kind := A.Unsigned32 ELSIF rest = "u2" THEN kind := A.Unsigned16
+  ELSIF rest = "u1" THEN kind := A.Unsigned8 ELSIF rest = "b1" THEN kind := A.Boolean
+  END;
+  big := (LEN(s) > 0) & (s[0] = ">");
+  IF (LEN(s) > 0) & (s[0] = "O") OR (LEN(rest) > 0) & (rest[0] = "O") THEN status := A.Pickled   (* O and |O, and O8 of old versions *)
+  ELSIF kind = 0 THEN status := A.Unsupported
+  ELSIF (s[0] # "<") & ~big & ((s[0] # "|") OR (rest[1] # "1") OR (LEN(rest) > 2)) THEN status := A.Unsupported   (* LIMITS.md#characters *)
+  END
+RETURN kind
+END KindOf;
+
+(* The numbers of a row, and all of them, or TooLarge if there are more than any file has. *)
+PROCEDURE Count(VAR shape: A.Shape; parts: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+
+  PROCEDURE Times(VAR n: INTEGER; factor: INTEGER);
+  BEGIN IF (factor > 0) & (n > 9223372036854775807 DIV factor) THEN status := A.TooLarge ELSE n := n * factor END   (* LIMITS.md#characters *)
+  END Times;
+
+BEGIN
+  status := A.Ok; shape.rows := 1; shape.columns := parts;
+  IF shape.dimensions > 0 THEN shape.rows := shape.size[0] END;
+  FOR i := 1 TO shape.dimensions - 1 DO Times(shape.columns, shape.size[i]) END
+RETURN status
+END Count;
+
+PROCEDURE ReadLine(VAR l: Line; VAR shape: A.Shape; VAR big: BOOLEAN): INTEGER;
+VAR key, word: STRING; seen: SET; status, k: INTEGER;
+
+  PROCEDURE Sizes;
+  BEGIN
+    Expect(l, "(");
+    WHILE (l.status = A.Ok) & (Peek(l) # ORD(")")) DO
+      IF shape.dimensions = A.MaxDimensions THEN Stop(l, A.Unsupported)
+      ELSE
+        shape.size[shape.dimensions] := Size(l); INC(shape.dimensions);
+        (* (3) is a number in Python, and (3,) is a list with one. *)
+        IF ~Skips(l, ",") & ((shape.dimensions = 1) OR (Peek(l) # ORD(")"))) THEN Stop(l, A.Corrupt) END
+      END
+    END;
+    Expect(l, ")")
+  END Sizes;
+
+BEGIN
+  l.at := 0; l.status := A.Ok; seen := {}; shape.dimensions := 0; Expect(l, "{");
+  WHILE (l.status = A.Ok) & (Peek(l) # ORD("}")) DO
+    key := Quoted(l); Expect(l, ":"); k := 3;
+    IF l.status # A.Ok THEN
+    ELSIF key = "descr" THEN
+      k := 0;
+      IF (Peek(l) = ORD("[")) OR (Peek(l) = ORD("(")) THEN Stop(l, A.Unsupported)   (* records, or a kind with a shape of its own, also with objects in them *)
+      ELSE word := Quoted(l); IF l.status = A.Ok THEN shape.kind := KindOf(word, big, status); Stop(l, status) END
+      END
+    ELSIF key = "fortran_order" THEN
+      k := 1; word := Word(l); shape.byColumns := word = "True"; IF ~shape.byColumns & (word # "False") THEN Stop(l, A.Corrupt) END
+    ELSIF key = "shape" THEN k := 2; Sizes
+    END;
+    IF (k = 3) OR (k IN seen) THEN Stop(l, A.Corrupt) ELSE INCL(seen, k) END;
+    IF ~Skips(l, ",") & (Peek(l) # ORD("}")) THEN Stop(l, A.Corrupt) END
+  END;
+  Expect(l, "}"); IF Peek(l) # 0 THEN Stop(l, A.Corrupt) END; IF seen # {0, 1, 2} THEN Stop(l, A.Corrupt) END
+RETURN l.status
+END ReadLine;
+
+(* ---- Writing ---- *)
+
+PROCEDURE NameOf(kind: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE kind OF
+    A.Real: s := "<f8" | A.Real32: s := "<f4" | A.Complex: s := "<c16" | A.Complex32: s := "<c8"
+  | A.Integer: s := "<i8" | A.Int32: s := "<i4" | A.Int16: s := "<i2" | A.Int8: s := "|i1"
+  | A.Unsigned64: s := "<u8" | A.Unsigned32: s := "<u4" | A.Unsigned16: s := "<u2" | A.Unsigned8: s := "|u1" | A.Boolean: s := "|b1"
+  END
+RETURN s
+END NameOf;
+
+(* The first 128 bytes. That is enough for the largest number of rows, so they are written again at the end, when the rows are counted. *)
+PROCEDURE Header(kind, rows, columns: INTEGER; vector: BOOLEAN; VAR head: ARRAY OF BYTE);
+VAR s: STRING; i: INTEGER;
+BEGIN
+  s := "{'descr': '" + NameOf(kind) + "', 'fortran_order': False, 'shape': (" + Text.FromInt(rows) + ",";
+  IF ~vector THEN s := s + " " + Text.FromInt(columns) END; s := s + "), }";
+  head[0] := First; FOR i := 1 TO Magic - 1 DO head[i] := Name[i - 1] END; head[Magic] := 1; head[Magic + 1] := 0;   (* LIMITS.md#fixed-by-the-format *)
+  head[Magic + 2] := Reserved - Magic - 4; head[Magic + 3] := 0;                         (* LIMITS.md#fixed-by-the-format *)
+  FOR i := Magic + 4 TO Reserved - 1 DO                                                  (* LIMITS.md#fixed-by-the-format *)
+    IF i - Magic - 4 < LEN(s) THEN head[i] := ORD(s[i - Magic - 4]) ELSE head[i] := ORD(" ") END
+  END;
+  head[Reserved - 1] := 10   (* LIMITS.md#characters *)
+END Header;
+END Arrays.Npy.

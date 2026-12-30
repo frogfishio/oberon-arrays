@@ -1,0 +1,176 @@
+(** Not for programs: the conversions between the bits of a file and REAL and INTEGER, and the statuses for the refusals of the system. They are
+    for the modules of this library. A module of its own lets the tests reach what no test can bring about, such as a full disk. *)
+MODULE Arrays.Internal;
+IMPORT A := Arrays, F := IO.Files, SYSTEM;
+
+CONST
+  Most = 9007199254740992;   (* 2^53: every INTEGER up to here is a REAL *)   (* LIMITS.md#bits-of-a-real *)
+
+(** The bytes of one number, and how many numbers one value has. 0 for no kind. *)
+PROCEDURE Width*(kind: INTEGER; VAR parts: INTEGER): INTEGER;
+VAR width: INTEGER;
+BEGIN
+  parts := 1; width := 0;
+  CASE kind OF
+    A.Real, A.Integer, A.Unsigned64: width := 8
+  | A.Real32, A.Int32, A.Unsigned32: width := 4
+  | A.Real16, A.Int16, A.Unsigned16: width := 2
+  | A.Int8, A.Unsigned8, A.Boolean: width := 1
+  | A.Complex: width := 8; parts := 2
+  | A.Complex32: width := 4; parts := 2
+  ELSE
+  END
+RETURN width
+END Width;
+
+(** Whether the kind has fractions. *)
+PROCEDURE IsReal*(kind: INTEGER): BOOLEAN;
+RETURN (kind >= A.Real) & (kind <= A.Complex32)
+END IsReal;
+
+(* ---- Fractions: LIMITS.md#bits-of-a-real ---- *)
+
+(* The bits of a REAL with the value of a shorter number. A NaN keeps its bits, and -0 its sign. *)
+PROCEDURE Widen(bits, exponents, fractions: INTEGER): INTEGER;
+VAR e, f, w, bias: INTEGER;
+BEGIN
+  f := bits MOD LSL(1, fractions); e := ASR(bits, fractions) MOD LSL(1, exponents); bias := 1023 - (LSL(1, exponents - 1) - 1);
+  IF e = LSL(1, exponents) - 1 THEN w := LSL(2047, 52)
+  ELSIF e > 0 THEN w := LSL(e + bias, 52)
+  ELSIF f = 0 THEN w := 0
+  ELSE
+    e := 1; WHILE f < LSL(1, fractions) DO f := 2 * f; DEC(e) END;
+    DEC(f, LSL(1, fractions)); w := LSL(e + bias, 52)
+  END;
+  w := w + LSL(f, 52 - fractions); IF ASR(bits, exponents + fractions) MOD 2 = 1 THEN w := ORD(BITS(w) + {63}) END
+RETURN w
+END Widen;
+
+(* The nearest number of 32 bits, the even one of two. FALSE if a finite number would become infinite. *)
+PROCEDURE Narrow(bits: INTEGER; VAR short: INTEGER): BOOLEAN;
+VAR e, m, cut, rest, half: INTEGER; ok: BOOLEAN;
+BEGIN
+  m := ORD(BITS(bits) * {0 .. 51}); e := ORD(BITS(bits) * {0 .. 62}) DIV LSL(1, 52); ok := TRUE;
+  IF e = 2047 THEN
+    short := 7F800000H + ASR(m, 29); IF (m > 0) & (short = 7F800000H) THEN short := 7FC00000H END
+  ELSE
+    INC(m, LSL(1, 52)); e := e - 1023 + 127; cut := 29; IF e < 1 THEN INC(cut, 1 - e); e := 1 END;
+    IF cut > 60 THEN short := 0
+    ELSE
+      short := ASR(m, cut); rest := m - LSL(short, cut); half := LSL(1, cut - 1);
+      IF (rest > half) OR (rest = half) & ODD(short) THEN INC(short) END;
+      INC(short, LSL(e - 1, 23)); ok := short < 7F800000H   (* LIMITS.md#bits-of-a-real *)
+    END
+  END;
+  IF bits < 0 THEN INC(short, 80000000H) END
+RETURN ok
+END Narrow;
+
+(* ---- What the modules call ---- *)
+
+(** The REAL with these bits. *)
+PROCEDURE AsReal*(word: INTEGER): REAL;
+RETURN SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, word))
+END AsReal;
+
+(** A number of the file as REAL. `word` holds its bits, for a kind with a sign extended to 64. Ok, Inexact, or Corrupt for a BOOLEAN that is
+    neither 0 nor 1. *)
+PROCEDURE ToReal*(kind, word: INTEGER; VAR x: REAL): INTEGER;
+VAR status, n: INTEGER;
+BEGIN
+  status := A.Ok;
+  CASE kind OF
+    A.Real, A.Complex: x := AsReal(word)
+  | A.Real32, A.Complex32: x := AsReal(Widen(word, 8, 23))   (* LIMITS.md#bits-of-a-real *)
+  | A.Real16: x := AsReal(Widen(word, 5, 10))                    (* LIMITS.md#bits-of-a-real *)
+  ELSE
+    IF (word < 0) & (kind = A.Unsigned64) THEN
+      (* From 2^63 on, so as an INTEGER it is negative. Half of it has 63 bits. *)
+      IF ODD(word) THEN status := A.Inexact
+      ELSE n := ORD(BITS(ASR(word, 1)) - {63}); x := FLT(n) * 2.0; WHILE ~ODD(n) DO n := n DIV 2 END; IF n >= Most THEN status := A.Inexact END
+      END
+    ELSIF (kind = A.Boolean) & (word > 1) THEN status := A.Corrupt
+    ELSE
+      x := FLT(word);
+      IF (word > Most) OR (word < -Most) THEN WHILE ~ODD(word) DO word := word DIV 2 END; IF ABS(word) >= Most THEN status := A.Inexact END END
+    END
+  END
+RETURN status
+END ToReal;
+
+(** A number of the file as INTEGER, of a kind without fractions. *)
+PROCEDURE ToInteger*(kind, word: INTEGER; VAR x: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := A.Ok;
+  IF (kind = A.Unsigned64) & (word < 0) THEN status := A.Inexact ELSIF (kind = A.Boolean) & (word > 1) THEN status := A.Corrupt ELSE x := word END
+RETURN status
+END ToInteger;
+
+(** The bits of a REAL for a file. Real32 and Complex32 round. FALSE if a finite number is too large for them. *)
+PROCEDURE FromReal*(kind: INTEGER; x: REAL; VAR word: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  word := SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)); ok := TRUE;
+  IF (kind = A.Real32) OR (kind = A.Complex32) THEN ok := Narrow(word, word) END
+RETURN ok
+END FromReal;
+
+(** Whether a kind without fractions can hold x. *)
+PROCEDURE Fits*(kind, x: INTEGER): BOOLEAN;
+VAR parts, bits: INTEGER; ok: BOOLEAN;
+BEGIN
+  bits := 8 * Width(kind, parts);
+  IF kind = A.Boolean THEN ok := (x = 0) OR (x = 1)
+  ELSIF kind = A.Integer THEN ok := TRUE
+  ELSIF kind = A.Unsigned64 THEN ok := x >= 0
+  ELSIF kind >= A.Unsigned32 THEN ok := (x >= 0) & (x < LSL(1, bits))
+  ELSE ok := (x >= -LSL(1, bits - 1)) & (x < LSL(1, bits - 1))
+  END
+RETURN ok
+END Fits;
+
+(** The number of `width` bytes at `at`, with its sign if it has one. *)
+PROCEDURE Load*(block: ARRAY OF BYTE; at, width: INTEGER; big, signed: BOOLEAN): INTEGER;
+VAR i, step, word: INTEGER;
+BEGIN
+  word := 0; step := 1; IF ~big THEN INC(at, width - 1); step := -1 END;
+  FOR i := 1 TO width DO word := LSL(word, 8) + block[at]; INC(at, step) END;   (* LIMITS.md#a-byte *)
+  IF signed & (width < 8) THEN word := ASR(LSL(word, 64 - 8 * width), 64 - 8 * width) END   (* LIMITS.md#a-byte *)
+
+RETURN word
+END Load;
+
+(** Put a number of `width` bytes at `at`, the lowest byte first. *)
+PROCEDURE Store*(VAR block: ARRAY OF BYTE; at, width, word: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO width - 1 DO block[at + i] := word MOD 256; word := ASR(word, 8) END   (* LIMITS.md#a-byte *)
+END Store;
+
+(** The 64 bits at `at`, the lowest byte first. Load gives the same. *)
+PROCEDURE Load64*(block: ARRAY OF BYTE; at: INTEGER): INTEGER;
+VAR high, low: INTEGER;
+BEGIN   (* LIMITS.md#a-byte *)
+  low := block[at] + LSL(block[at + 1], 8) + LSL(block[at + 2], 16) + LSL(block[at + 3], 24);
+  high := block[at + 4] + LSL(block[at + 5], 8) + LSL(block[at + 6], 16) + LSL(block[at + 7], 24)
+RETURN LSL(high, 32) + low
+END Load64;
+
+(** Whether the kind has a sign outside of its bits as a fraction. *)
+PROCEDURE IsSigned*(kind: INTEGER): BOOLEAN;
+RETURN (kind >= A.Integer) & (kind <= A.Int8)
+END IsSigned;
+
+(** The status for a reason of IO.Files. *)
+PROCEDURE Why*(reason: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  CASE reason OF
+    F.Missing: status := A.NotFound
+  | F.Denied: status := A.Denied
+  | F.StorageFull: status := A.StorageFull
+  ELSE status := A.Failed
+  END
+RETURN status
+END Why;
+END Arrays.Internal.

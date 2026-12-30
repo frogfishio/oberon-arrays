@@ -1,0 +1,39 @@
+MODULE Main;
+(* A file of measurements, written and read in blocks, so it could be larger than the memory. *)
+IMPORT Arrays, Arrays.Npy, Math, Text, IO, C := IO.Console;
+
+CONST Path = "measured.npy"; Rows = 100000; Columns = 3;
+
+PROCEDURE Check(status: INTEGER);
+BEGIN IF status # Arrays.Ok THEN ASSERT(C.PrintLine(Path + ": " + Arrays.Describe(status)) = IO.Ok); ASSERT(FALSE) END
+END Check;
+
+PROCEDURE Measure;
+VAR w: Npy.Writer; block: ARRAY 1000 * Columns OF REAL; row, i: INTEGER; t: REAL;
+BEGIN
+  Check(Npy.Create(w, Path, Arrays.Real, Columns)); DEFER Npy.Discard(w);
+  FOR row := 0 TO Rows - 1 DO
+    i := row MOD 1000 * Columns; t := FLT(row) / 1000.0;
+    block[i] := t; block[i + 1] := Math.Sin(t); block[i + 2] := Math.Cos(t);
+    IF row MOD 1000 = 999 THEN Check(Npy.Write(w, block, 1000)) END
+  END;
+  Check(Npy.Finish(w))
+END Measure;
+
+PROCEDURE Largest(): REAL;
+VAR r: Npy.Reader; shape: Arrays.Shape; block: ARRAY 5000 OF REAL; rows, i, status: INTEGER; most: REAL;
+BEGIN
+  Check(Npy.Open(r, Path, shape)); ASSERT(C.PrintLine(Text.FromInt(shape.rows) + " rows of " + Text.FromInt(shape.columns)) = IO.Ok); most := -1.0;
+  REPEAT
+    status := Npy.Read(r, block, rows);
+    FOR i := 0 TO rows - 1 DO IF block[i * shape.columns + 1] > most THEN most := block[i * shape.columns + 1] END END
+  UNTIL status # Arrays.Ok;
+  IF status # Arrays.End THEN Check(status) END; Check(Npy.Close(r))
+RETURN most
+END Largest;
+
+PROCEDURE main(): INTEGER;
+BEGIN Measure; ASSERT(Largest() > 0.999); ASSERT(C.PrintLine("ok") = IO.Ok)
+RETURN 0
+END main;
+END Main.

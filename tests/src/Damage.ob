@@ -1,0 +1,123 @@
+MODULE Damage;
+(* Headers in all their forms, and files that are cut or changed. *)
+IMPORT A := Arrays, Arrays.Npy, P := Paper, Text;
+
+VAR reals: ARRAY 100 OF REAL;
+
+(* The status for a header, with `bytes` zeros behind it. *)
+PROCEDURE Opened(version: INTEGER; header: STRING; bytes: INTEGER; VAR shape: A.Shape): INTEGER;
+VAR r: Npy.Reader; i, status: INTEGER;
+BEGIN
+  P.Begin(version, Text.Encode(header)); FOR i := 1 TO bytes DO P.Add(0, 1, FALSE) END;
+  status := Npy.OpenBytes(r, P.Data(P.Used()), shape); ASSERT((Npy.Close(r) = A.Ok) = (status = A.Ok))
+RETURN status
+END Opened;
+
+PROCEDURE Is(header: STRING; bytes, want: INTEGER);
+VAR shape: A.Shape;
+BEGIN ASSERT(Opened(1, header, bytes, shape) = want)
+END Is;
+
+PROCEDURE Kind(descr: STRING; bytes, want: INTEGER);
+BEGIN Is("{'descr': '" + descr + "', 'fortran_order': False, 'shape': (1,), }\n", bytes, want)
+END Kind;
+
+(* The status for this kind, in words of Python. *)
+PROCEDURE Descr(text: STRING): INTEGER;
+VAR shape: A.Shape;
+RETURN Opened(1, "{'descr': " + text + ", 'fortran_order': False, 'shape': (1,), }\n", 8, shape)
+END Descr;
+
+(* The status for the word behind fortran_order, with this between the words. *)
+PROCEDURE Order(word, blank: STRING): INTEGER;
+VAR shape: A.Shape;
+RETURN Opened(1, "{" + blank + "'descr'" + blank + ":'<f8'," + blank + "'fortran_order':" + blank + word + ",'shape':(" + blank + "1,)}" + blank + "\n", 8, shape)
+END Order;
+
+PROCEDURE Shape(sizes: STRING; bytes, want: INTEGER);
+BEGIN Is("{'descr': '<f8', 'fortran_order': False, 'shape': " + sizes + ", }\n", bytes, want)
+END Shape;
+
+PROCEDURE Headers;
+VAR shape: A.Shape; s: STRING; i: INTEGER;
+BEGIN
+  (* The same header in other words *)
+  Is("{'descr': '<f8', 'fortran_order': False, 'shape': (2,), }", 16, A.Ok); Is("{'shape':(2,),'fortran_order':False,'descr':'<f8'}", 16, A.Ok);
+  Is("  { \"shape\" : ( 2 , ) , \"descr\" : \"<f8\" , \"fortran_order\" : True }   \n", 16, A.Ok); Is("{'shape': (2L,), 'fortran_order': False, 'descr': '<f8'}\n", 16, A.Ok);
+  ASSERT((Opened(2, "{'descr': '<f8', 'fortran_order': False, 'shape': (2, 1), }\n", 16, shape) = A.Ok) & (shape.dimensions = 2) & (shape.rows = 2) & (shape.columns = 1));
+  ASSERT((Opened(3, "{'descr': '<f8', 'fortran_order': True, 'shape': (2, 1), }\n", 16, shape) = A.Ok) & shape.byColumns);
+  ASSERT(Opened(4, "{'descr': '<f8', 'fortran_order': False, 'shape': (2,), }\n", 16, shape) = A.Unsupported); ASSERT(Opened(0, "", 9, shape) = A.Unsupported);
+  P.Begin(1, Text.Encode("{'descr': '<f8', 'fortran_order': False, 'shape': (0,), }\n")); P.Change(7, 1);
+  P.File(P.In("d.npy")); ASSERT(Npy.Load(P.In("d.npy"), reals, i, i) = A.Unsupported);                                                        (* version 1.1 *)
+  (* What is no such header *)
+  ASSERT((Order("True", "\t") = A.Ok) & (Order("False", "\t \n") = A.Ok));                                                                    (* tabs are blanks *)
+  ASSERT((Order("None", "") = A.Corrupt) & (Order("Truex", "") = A.Corrupt) & (Order("true", "") = A.Corrupt) & (Order("", "") = A.Corrupt));      (* neither True nor False *)
+  ASSERT((Order("True", "\r\n") = A.Corrupt) & (Order("True", "\r") = A.Corrupt));                                                         (* copied as text *)
+  Is("", 9, A.Corrupt); Is("{}", 9, A.Corrupt); Is("{'descr': '<f8', 'fortran_order': False}", 9, A.Corrupt); Is("{'descr': '<f8', 'shape': (1,)}", 8, A.Corrupt);
+  Is("{'fortran_order': False, 'shape': (1,)}", 8, A.Corrupt); Is("{'descr': '<f8', 'descr': '<f8', 'fortran_order': False, 'shape': (1,)}", 8, A.Corrupt);
+  Is("{'descr': '<f8', 'fortran_order': False, 'shape': (1,), 'more': 1}", 8, A.Corrupt); Is("{'descr': '<f8', 'fortran_order': False, 'shape': (1,)} x", 8, A.Corrupt);
+  Is("{'descr': '<f8', 'fortran_order': 0, 'shape': (1,)}", 8, A.Corrupt); Is("{'descr': '<f8', 'fortran_order': Falsehood, 'shape': (1,)}", 8, A.Corrupt);
+  Is("{'descr': '<f8' 'fortran_order': False, 'shape': (1,)}", 8, A.Corrupt); Is("{'descr': '<f8, 'fortran_order': False, 'shape': (1,)}", 8, A.Unsupported);
+  Is("{'descr': <f8, 'fortran_order': False, 'shape': (1,)}", 8, A.Corrupt); Is("'descr': '<f8', 'fortran_order': False, 'shape': (1,)", 8, A.Corrupt);
+  Is("{'descr': '<f8', 'fortran_order': False, 'shape': (1,)", 8, A.Corrupt); Is("{'descr\\x72': '<f8', 'fortran_order': False, 'shape': (1,)}", 8, A.Corrupt);
+  Shape("(3)", 24, A.Corrupt); Shape("3", 24, A.Corrupt); Shape("(3 4)", 96, A.Corrupt); Shape("(,)", 8, A.Corrupt); Shape("(-1,)", 8, A.Corrupt); Shape("(1.0,)", 8, A.Corrupt); Shape("(1,,)", 8, A.Corrupt);
+  Shape("(1, 1", 8, A.Corrupt); Shape("[1, 1]", 8, A.Corrupt); Shape("(1, 1)", 8, A.Ok);
+  (* Sizes that no file has *)
+  Shape("(9223372036854775807,)", 8, A.Truncated); Shape("(9223372036854775808,)", 8, A.TooLarge); Shape("(99999999999999999999999999,)", 8, A.TooLarge);
+  Shape("(2305843009213693952, 8)", 0, A.Truncated); Shape("(1, 4611686018427387904, 4)", 0, A.TooLarge); Shape("(1, 2305843009213693952)", 0, A.Truncated); Shape("(3, 1)", 16, A.Truncated);
+  Shape("(3, 1)", 25, A.TrailingData); Shape("(3, 0)", 1, A.TrailingData); Shape("(0, 3)", 1, A.TrailingData);
+  s := "("; FOR i := 1 TO 64 DO s := s + "1," END; Shape(s + ")", 8, A.Ok); Shape(s + "1)", 8, A.Unsupported);
+  (* Kinds that are not read *)
+  Kind("|O", 8, A.Pickled); Kind("O", 8, A.Pickled); Kind("|O8", 8, A.Pickled); Kind("<O4", 4, A.Pickled); ASSERT(Descr("'O8'") = A.Pickled);   (* objects of old versions *)
+  ASSERT(Descr("[('a', '|O')]") = A.Unsupported); ASSERT(Descr("('|O', (2,))") = A.Unsupported);                                             (* objects in records *)
+  Kind("<f16", 16, A.Unsupported); Kind("<c32", 32, A.Unsupported); Kind("<M8[ns]", 8, A.Unsupported); Kind("<m8[s]", 8, A.Unsupported);
+  Kind("<U5", 20, A.Unsupported); Kind("|S5", 5, A.Unsupported); Kind("|V8", 8, A.Unsupported); Kind("f8", 8, A.Unsupported); Kind("|f8", 8, A.Unsupported); Kind("=f8", 8, A.Unsupported); Kind("", 8, A.Unsupported);
+  Kind("<", 8, A.Unsupported); Kind("|i1", 1, A.Ok); Kind(">b1", 1, A.Ok); Kind("<i3", 3, A.Unsupported);
+  Is("{'descr': [('a', '<f8')], 'fortran_order': False, 'shape': (1,)}", 8, A.Unsupported); Is("{'descr': [('a', '|O')], 'fortran_order': False, 'shape': (1,)}", 8, A.Unsupported);
+  Is("{'descr': ('<f8', (2,)), 'fortran_order': False, 'shape': (1,)}", 16, A.Unsupported); Is("{'descr': '<f8', 'fortran_order': False, 'shape': (1,)}" + STR(0X) + " more", 8, A.Corrupt);
+  (* A header may be 65535 bytes long, and no longer *)
+
+  P.Begin(2, Text.Encode("{'descr': '<f8', 'fortran_order': False, 'shape': (0,), }")); FOR i := 1 TO 65535 - 57 DO P.Add(32, 1, FALSE) END;
+  P.Change(8, 255); P.Change(9, 255); P.File(P.In("d.npy")); ASSERT(Npy.Load(P.In("d.npy"), reals, i, i) = A.Ok);
+  P.Add(32, 1, FALSE); P.Change(8, 0); P.Change(9, 0); P.Change(10, 1); P.File(P.In("d.npy")); ASSERT(Npy.Load(P.In("d.npy"), reals, i, i) = A.TooLarge);
+  P.Change(11, 255); P.File(P.In("d.npy")); ASSERT(Npy.Load(P.In("d.npy"), reals, i, i) = A.TooLarge)
+END Headers;
+
+(* Every cut, and every byte with each other value: never more than the file has, and never a stop. *)
+PROCEDURE Broken;
+VAR r: Npy.Reader; shape: A.Shape; i, v, old, n, status, size, start: INTEGER; values: ARRAY 6 OF REAL;
+BEGIN
+  P.Usual("<f8", "(3, 2)", FALSE); start := P.Used(); FOR i := 1 TO 6 DO P.Add(P.Bits(FLT(i)), 8, FALSE) END; size := P.Used();
+  FOR i := 0 TO size - 1 DO ASSERT(Npy.OpenBytes(r, P.Data(i), shape) = A.Truncated) END;                                          (* each cut *)
+  FOR i := 0 TO start - 1 DO
+    old := P.At(i);
+    FOR v := 0 TO 255 DO
+      IF v # old THEN
+        P.Change(i, v); status := Npy.OpenBytes(r, P.Data(size), shape);
+        IF i < 6 THEN ASSERT(status = A.WrongFormat) END;                                                                          (* the first bytes *)
+        IF status = A.Ok THEN
+          ASSERT(shape.rows * shape.columns <= 48);
+          REPEAT status := Npy.Read(r, values, n) UNTIL status # A.Ok;
+          ASSERT((status = A.End) OR (status = A.Inexact) OR (status = A.TooSmall)); ASSERT(Npy.Close(r) = A.Ok)
+        ELSE ASSERT((status >= A.TooLarge) & (status <= A.TrailingData) & (shape.rows = 0))
+        END
+      END
+    END;
+    P.Change(i, old)
+  END
+END Broken;
+
+PROCEDURE Names;
+VAR rows, columns, i: INTEGER;
+BEGIN
+  P.Begin(1, Text.Encode("")); P.File(P.In("d.npy"));
+  FOR i := 1 TO 12000 DO ASSERT(Npy.Load(P.In("d.npy"), reals, rows, columns) = A.Truncated) END;   (* a file that is refused is closed again *)
+
+  ASSERT(Npy.Load(".", reals, rows, columns) = A.Failed);
+  FOR rows := A.Ok TO A.Failed DO ASSERT((LEN(A.Describe(rows)) > 1) & (A.Describe(rows) # "unknown status")) END; ASSERT((A.Describe(A.Failed + 1) = "unknown status") & (A.Describe(-1) = "unknown status"))
+END Names;
+
+PROCEDURE Test*;
+BEGIN Headers; Broken; Names
+END Test;
+END Damage.

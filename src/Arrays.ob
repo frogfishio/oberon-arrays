@@ -1,0 +1,119 @@
+(** What the formats have in common: the statuses, the kinds of numbers, and the shape of an array. Arrays.Npy reads and writes the files
+    of NumPy. *)
+MODULE Arrays;
+
+CONST
+  (** It worked. *)
+  Ok* = 0;
+  (** There are no more rows. *)
+  End* = 1;
+  (** A count, a row or a kind is outside of what the call allows. *)
+  InvalidRange* = 2;
+  (** The call came at the wrong moment: Open, OpenBytes, Create and CreateVector need a Reader or Writer that is
+      closed, and every other call one that is open. *)
+  InvalidState* = 3;
+  (** Your array is too small. Take a larger one: `rows` and `columns`, or the shape, say what the file has. *)
+  TooSmall* = 4;
+  (** The file is beyond the limits of this library, in its header or in the sizes that it promises. A larger array does not help. *)
+  TooLarge* = 5;
+  (** The next number cannot be given without a loss, such as an INTEGER of more than 53 bits as REAL. *)
+  Inexact* = 6;
+  (** The numbers are of another kind than the call takes. The shape has the kind, and the README says which call takes it. *)
+  WrongKind* = 7;
+  (** The rows of the file are not as long as those of the table. *)
+  WrongShape* = 8;
+  (** The file has something that this library does not read, such as text, dates or records, whatever is in the records. *)
+  Unsupported* = 9;
+  (** The values of the file are Python objects. They are programs, and are never read. *)
+  Pickled* = 10;
+  (** The file is of another format. *)
+  WrongFormat* = 11;
+  (** The end of the file is missing. *)
+  Truncated* = 12;
+  (** The header or a value is damaged. *)
+  Corrupt* = 13;
+  (** More follows after the last number. *)
+  TrailingData* = 14;
+  (** There is no such file, or no such folder. *)
+  NotFound* = 15;
+  (** The system refused access. *)
+  Denied* = 16;
+  (** The disk is full. *)
+  StorageFull* = 17;
+  (** Any other refusal by the system, such as for a folder or an impossible name. *)
+  Failed* = 18;
+
+  (** REAL, 64 bits. *)
+  Real* = 1;
+  (** A number of 32 bits. Reading it is exact, and writing it rounds. *)
+  Real32* = 2;
+  (** A number of 16 bits. It is only read. *)
+  Real16* = 3;
+  (** Two REALs for each value, the real part first. *)
+  Complex* = 4;
+  (** Two numbers of 32 bits for each value, the real part first. *)
+  Complex32* = 5;
+  (** INTEGER, 64 bits. *)
+  Integer* = 6;
+  (** 32 bits with a sign. *)
+  Int32* = 7;
+  (** 16 bits with a sign. *)
+  Int16* = 8;
+  (** 8 bits with a sign. *)
+  Int8* = 9;
+  (** 64 bits without a sign. *)
+  Unsigned64* = 10;
+  (** 32 bits without a sign. *)
+  Unsigned32* = 11;
+  (** 16 bits without a sign. *)
+  Unsigned16* = 12;
+  (** 8 bits without a sign. *)
+  Unsigned8* = 13;
+  (** One byte, 0 for false and 1 for true. *)
+  Boolean* = 14;
+
+  (** The most dimensions that a file may have. *)
+  MaxDimensions* = 64;   (* LIMITS.md#dimensions *)
+
+TYPE
+  (** What a file holds. A row is all that belongs to one value of the first index. `columns` counts the numbers in it as you get them, so a
+      complex value counts twice. A file with one dimension has one column, and a single number is one row.
+
+      `kind`: one of the kinds above, such as Real.
+      `dimensions`: how many there are. `size` holds them, the first one first.
+      `byColumns`: the file has the numbers column by column, as Fortran does. You get them by rows all the same. *)
+  Shape* = RECORD
+    kind*, rows*, columns*, dimensions*: INTEGER;
+    size*: ARRAY MaxDimensions OF INTEGER;
+    byColumns*: BOOLEAN
+  END;
+
+(** A sentence for every status, to show to a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "ok"
+  | End: s := "there are no more rows"
+  | InvalidRange: s := "an argument is outside its allowed range"
+  | InvalidState: s := "the call came at the wrong moment: only a closed Reader or Writer can be opened, and all else needs an open one"
+  | TooSmall: s := "the array is too small for the numbers of the file, so take a larger one"
+  | TooLarge: s := "the header or the sizes in it are over the limits of this library, and a larger array does not help"
+  | Inexact: s := "a number cannot be converted without a loss"
+  | WrongKind: s := "the numbers are of another kind than the call takes"
+  | WrongShape: s := "the rows of the file and of the table differ in length"
+  | Unsupported: s := "the file has values or a version that this library does not read"
+  | Pickled: s := "the values are Python objects, which are programs and are never read"
+  | WrongFormat: s := "the file is of another format"
+  | Truncated: s := "the end of the file is missing"
+  | Corrupt: s := "the file is damaged"
+  | TrailingData: s := "more bytes follow after the last number"
+  | NotFound: s := "there is no such file or folder"
+  | Denied: s := "the system refused access"
+  | StorageFull: s := "the disk is full"
+  | Failed: s := "the system refused"
+  ELSE s := "unknown status"
+  END
+RETURN s
+END Describe;
+END Arrays.

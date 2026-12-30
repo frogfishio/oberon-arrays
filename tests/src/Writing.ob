@@ -1,0 +1,143 @@
+MODULE Writing;
+(* Files made by the library, compared with those of Paper byte by byte, and read again. *)
+IMPORT A := Arrays, Arrays.Npy, P := Paper, Text, Random, F := IO.Files, IO;
+
+CONST Many = 20000;
+
+VAR reals, back: ARRAY Many OF REAL; integers, again: ARRAY Many OF INTEGER;
+
+(* The header that the library writes: 128 bytes, with blanks behind it. *)
+PROCEDURE Paper(descr, sizes: STRING);
+VAR s: STRING;
+BEGIN s := "{'descr': '" + descr + "', 'fortran_order': False, 'shape': " + sizes + ", }"; WHILE LEN(s) < 117 DO s := s + " " END; P.Begin(1, Text.Encode(s + "\n"))
+END Paper;
+
+PROCEDURE Bytes;
+VAR i, rows, columns: INTEGER; w: Npy.Writer; table: ARRAY 3, 2 OF REAL; narrow: ARRAY 3, 1 OF REAL; special: ARRAY 8 OF INTEGER;
+BEGIN
+  (* One dimension and two. Every bit stays: NaNs with their load, -0, the smallest and the infinite. *)
+  special[0] := 7FF8000000001234H; special[1] := 7FF0000000000001H; special[2] := -9223372036854775807 - 1; special[3] := 1; special[4] := 7FF0000000000000H; special[5] := -1; special[6] := 0; special[7] := P.Bits(0.1);
+  FOR i := 0 TO 7 DO reals[i] := P.Real(special[i]) END;
+  Paper("<f8", "(6,)"); FOR i := 0 TO 5 DO P.Add(special[i], 8, FALSE) END; ASSERT((Npy.Save(P.In("w.npy"), reals, 6) = A.Ok) & P.Is(P.In("w.npy")));
+  Paper("<f8", "(6, 1)"); FOR i := 0 TO 5 DO P.Add(special[i], 8, FALSE) END; ASSERT((Npy.SaveRows(P.In("w.npy"), reals, 6, 1) = A.Ok) & P.Is(P.In("w.npy")));
+  Paper("<f8", "(4, 2)"); FOR i := 0 TO 7 DO P.Add(special[i], 8, FALSE) END; ASSERT((Npy.SaveRows(P.In("w.npy"), reals, 4, 2) = A.Ok) & P.Is(P.In("w.npy")));
+  ASSERT((Npy.Load(P.In("w.npy"), back, rows, columns) = A.Ok) & (rows = 4) & (columns = 2)); FOR i := 0 TO 7 DO ASSERT(P.Bits(back[i]) = special[i]) END;
+  FOR i := 0 TO 5 DO table[i DIV 2, i MOD 2] := FLT(i) END; Paper("<f8", "(2, 2)"); FOR i := 0 TO 3 DO P.Add(P.Bits(FLT(i)), 8, FALSE) END; ASSERT((Npy.SaveTable(P.In("w.npy"), table, 2) = A.Ok) & P.Is(P.In("w.npy")));
+  Paper("<f8", "(3, 1)"); FOR i := 0 TO 2 DO narrow[i, 0] := FLT(i); P.Add(P.Bits(FLT(i)), 8, FALSE) END; ASSERT((Npy.SaveTable(P.In("w.npy"), narrow, 3) = A.Ok) & P.Is(P.In("w.npy")));   (* one column *)
+  Paper("<i8", "(3,)"); FOR i := 0 TO 2 DO integers[i] := special[i]; P.Add(special[i], 8, FALSE) END; ASSERT((Npy.SaveIntegers(P.In("w.npy"), integers, 3) = A.Ok) & P.Is(P.In("w.npy")));
+  Paper("<i8", "(1, 3)"); FOR i := 0 TO 2 DO P.Add(special[i], 8, FALSE) END; ASSERT((Npy.SaveIntegerRows(P.In("w.npy"), integers, 1, 3) = A.Ok) & P.Is(P.In("w.npy")));
+  ASSERT((Npy.LoadIntegers(P.In("w.npy"), again, rows, columns) = A.Ok) & (rows = 1) & (columns = 3) & (again[0] = special[0]) & (again[2] = special[2]));
+  (* Without a row, and without a column *)
+  Paper("<f8", "(0,)"); ASSERT((Npy.Save(P.In("w.npy"), reals, 0) = A.Ok) & P.Is(P.In("w.npy"))); Paper("<f8", "(0, 5)"); ASSERT((Npy.SaveRows(P.In("w.npy"), reals, 0, 5) = A.Ok) & P.Is(P.In("w.npy")));
+  Paper("<i8", "(5, 0)"); ASSERT((Npy.SaveIntegerRows(P.In("w.npy"), integers, 5, 0) = A.Ok) & P.Is(P.In("w.npy")));
+  (* Complex numbers and the short kinds *)
+  Paper("<c16", "(2, 1)"); FOR i := 0 TO 3 DO P.Add(special[i], 8, FALSE) END;
+  ASSERT((Npy.Create(w, P.In("w.npy"), A.Complex, 1) = A.Ok) & (Npy.Write(w, reals, 1) = A.Ok)); reals[0] := reals[2]; reals[1] := reals[3]; ASSERT((Npy.Write(w, reals, 1) = A.Ok) & (Npy.Finish(w) = A.Ok) & P.Is(P.In("w.npy")));
+  Paper("<c8", "(1,)"); P.Add(3FC00000H, 4, FALSE); P.Add(0BF800000H, 4, FALSE); reals[0] := 1.5; reals[1] := -1.0; ASSERT((Npy.CreateVector(w, P.In("w.npy"), A.Complex32) = A.Ok) & (Npy.Write(w, reals, 1) = A.Ok) & (Npy.Finish(w) = A.Ok) & P.Is(P.In("w.npy")));   (* a vector *)
+END Bytes;
+
+(* The least and the greatest of a kind are written, and those beside them are not. *)
+PROCEDURE Integer(kind: INTEGER);
+VAR low, high: INTEGER; descr: STRING; width, i, n: INTEGER; w: Npy.Writer; one: ARRAY 2 OF INTEGER; r: Npy.Reader; shape: A.Shape;
+BEGIN
+  width := 1; low := 0;
+  CASE kind OF
+    A.Integer: descr := "<i8"; width := 8; low := -9223372036854775807 - 1; high := 9223372036854775807
+  | A.Int32: descr := "<i4"; width := 4; low := -2147483648; high := 2147483647
+  | A.Int16: descr := "<i2"; width := 2; low := -32768; high := 32767
+  | A.Int8: descr := "|i1"; low := -128; high := 127
+  | A.Unsigned64: descr := "<u8"; width := 8; high := 9223372036854775807
+  | A.Unsigned32: descr := "<u4"; width := 4; high := 4294967295
+  | A.Unsigned16: descr := "<u2"; width := 2; high := 65535
+  | A.Unsigned8: descr := "|u1"; high := 255
+  | A.Boolean: descr := "|b1"; high := 1
+  END;
+  Paper(descr, "(2,)"); P.Add(low, width, FALSE); P.Add(high, width, FALSE); one[0] := low; one[1] := high;
+  ASSERT((Npy.CreateVector(w, P.In("w.npy"), kind) = A.Ok) & (Npy.WriteIntegers(w, one, 2) = A.Ok));
+  IF kind # A.Integer THEN one[1] := low - 1; ASSERT(Npy.WriteIntegers(w, one, 2) = A.Inexact) END;                               (* too low *)
+  IF (kind # A.Integer) & (kind # A.Unsigned64) THEN one[1] := high + 1; ASSERT(Npy.WriteIntegers(w, one, 2) = A.Inexact) END;   (* too high *)
+  ASSERT((Npy.Write(w, reals, 1) = A.WrongKind) & (Npy.Finish(w) = A.Ok) & P.Is(P.In("w.npy")));
+  ASSERT((Npy.Open(r, P.In("w.npy"), shape) = A.Ok) & (shape.kind = kind) & (Npy.ReadIntegers(r, again, n) = A.Ok) & (n = 2) & (again[0] = low) & (again[1] = high) & (Npy.Close(r) = A.Ok))
+END Integer;
+
+(* ---- Rounding to 32 bits ---- *)
+
+PROCEDURE Rounded(bits: INTEGER): INTEGER;
+VAR w: Npy.Writer; one: ARRAY 1 OF REAL; status, x: INTEGER; report: F.Report; data: BYTES;
+BEGIN
+  one[0] := P.Real(bits); ASSERT(Npy.CreateVector(w, P.In("w.npy"), A.Real32) = A.Ok); status := Npy.Write(w, one, 1);
+  IF status = A.Ok THEN
+    ASSERT((Npy.Finish(w) = A.Ok) & (F.ReadAll(P.In("w.npy"), 1000, data, report) = IO.Ok) & (LEN(data) = 132)); x := data[128] + 256 * (data[129] + 256 * (data[130] + 256 * data[131]))
+  ELSE Npy.Discard(w); x := -status
+  END
+RETURN x
+END Rounded;
+
+PROCEDURE Rounding;
+VAR i, word, low, got: INTEGER; s: Random.State; r: Npy.Reader; shape: A.Shape; w: Npy.Writer; n: INTEGER; here, down, up, x: REAL;
+BEGIN
+  ASSERT((Rounded(P.Bits(1.5)) = 3FC00000H) & (Rounded(P.Bits(0.1)) = 3DCCCCCDH) & (Rounded(P.Bits(-0.1)) = 0BDCCCCCDH) & (Rounded(0) = 0) & (Rounded(-9223372036854775807 - 1) = 80000000H));
+  ASSERT(Rounded(P.Bits(1.0) + LSL(1, 28)) = 3F800000H); ASSERT(Rounded(P.Bits(1.0) + LSL(3, 28)) = 3F800002H);                   (* halves go to the even one *)
+  ASSERT(Rounded(P.Bits(1.0) + LSL(1, 28) + 1) = 3F800001H); ASSERT(Rounded(P.Bits(1.0) + LSL(1, 28) - 1) = 3F800000H); ASSERT(Rounded(P.Bits(2.0) - 1) = 40000000H);
+  (* The greatest: half a step above it is too large *)
+  ASSERT(Rounded(47EFFFFFE0000000H) = 7F7FFFFFH); ASSERT(Rounded(47EFFFFFEFFFFFFFH) = 7F7FFFFFH); ASSERT(Rounded(47EFFFFFF0000000H) = -A.Inexact); ASSERT(Rounded(7FEFFFFFFFFFFFFFH) = -A.Inexact);
+  ASSERT((Rounded(7FF0000000000000H) = 7F800000H) & (Rounded(7FF8000000000000H) = 7FC00000H) & (Rounded(7FF0000000000001H) = 7FC00000H) & (Rounded(7FF4000000000000H) = 7FA00000H));
+  (* The smallest: half of it goes to 0, and a little more does not *)
+  ASSERT((Rounded(P.Bits(P.Real(36A0000000000000H))) = 1) & (Rounded(3690000000000000H) = 0) & (Rounded(3690000000000001H) = 1) & (Rounded(1) = 0) & (Rounded(380FFFFFFFFFFFFFH) = 800000H));
+  ASSERT(Rounded(36A8000000000000H) = 2);
+  (* At random, against the neighbours: a number of 32 bits, and a REAL between it and the next *)
+  Random.Seed(s, 11); ASSERT(Npy.CreateVector(w, P.In("w.npy"), A.Real32) = A.Ok);
+  P.Usual("<f4", "(20000,)", FALSE); FOR i := 0 TO Many - 2 BY 2 DO word := ASR(Random.Next(s), 8) MOD 7F7FFFFFH; IF i MOD 4 = 0 THEN word := word MOD 1000000H END; P.Add(word, 4, FALSE); P.Add(word + 1, 4, FALSE); integers[i] := word END;
+  ASSERT((Npy.OpenBytes(r, P.Data(P.Used()), shape) = A.Ok) & (Npy.Read(r, back, n) = A.Ok) & (n = Many) & (Npy.Close(r) = A.Ok));
+  FOR i := 0 TO Many - 2 BY 2 DO low := P.Bits(back[i]); reals[i DIV 2] := P.Real(low + ASR(Random.Next(s), 8) MOD (P.Bits(back[i + 1]) - low)) END;
+  ASSERT((Npy.Write(w, reals, Many DIV 2) = A.Ok) & (Npy.Finish(w) = A.Ok)); Paper("<f4", "(10000,)");
+  FOR i := 0 TO Many - 2 BY 2 DO
+    down := back[i]; up := back[i + 1]; x := reals[i DIV 2]; here := x - down; word := integers[i]; IF (here > up - x) OR (here = up - x) & ODD(word) THEN INC(word) END; P.Add(word, 4, FALSE)
+  END;
+  ASSERT(P.Is(P.In("w.npy")))                                                                                                          (* the nearer neighbour *)
+END Rounding;
+
+(* ---- Blocks ---- *)
+
+(* More rows than a block holds, in steps of many lengths, with numbers of 1, 4 and 8 bytes. *)
+PROCEDURE Blocks;
+VAR w: Npy.Writer; r: Npy.Reader; shape: A.Shape; i, k, step, row, n, kind, total: INTEGER;
+BEGIN
+  FOR k := 0 TO 2 DO
+    IF k = 0 THEN kind := A.Unsigned8 ELSIF k = 1 THEN kind := A.Int32 ELSE kind := A.Integer END; total := 0; step := 0; ASSERT(Npy.Create(w, P.In("b.npy"), kind, 3) = A.Ok);
+    WHILE total < 100000 DO FOR i := 0 TO step * 3 - 1 DO integers[i] := (total * 3 + i) MOD 251 END; ASSERT(Npy.WriteIntegers(w, integers, step) = A.Ok); INC(total, step); step := (step * 7 + 1) MOD 6007 END;
+    ASSERT((Npy.Finish(w) = A.Ok) & (Npy.Open(r, P.In("b.npy"), shape) = A.Ok) & (shape.rows = total) & (shape.columns = 3)); row := 0;
+    WHILE Npy.ReadIntegers(r, again, n) = A.Ok DO FOR i := 0 TO n * 3 - 1 DO ASSERT(again[i] = (row * 3 + i) MOD 251) END; INC(row, n) END;   (* all of them *)
+    ASSERT(row = total); ASSERT((Npy.Seek(r, 77777) = A.Ok) & (Npy.ReadIntegers(r, again, n) = A.Ok) & (again[0] = 77777 * 3 MOD 251) & (Npy.Close(r) = A.Ok))
+  END
+END Blocks;
+
+(* ---- Whole or not at all ---- *)
+
+PROCEDURE Safe;
+VAR w: Npy.Writer; rows, columns: INTEGER;
+BEGIN
+  reals[0] := 1.0; reals[1] := 1.0E300; ASSERT(Npy.Save(P.In("s.npy"), reals, 1) = A.Ok);
+  ASSERT((Npy.Create(w, P.In("s.npy"), A.Real, 2) = A.Ok) & (Npy.Create(w, P.In("x.npy"), A.Real, 2) = A.InvalidState) & (Npy.Write(w, reals, 1) = A.Ok));
+  ASSERT((Npy.Load(P.In("s.npy"), back, rows, columns) = A.Ok) & (rows = 1) & (columns = 1)); Npy.Discard(w); Npy.Discard(w);                 (* the old one is still there *)
+  ASSERT((Npy.Load(P.In("s.npy"), back, rows, columns) = A.Ok) & (columns = 1) & (Npy.Write(w, reals, 1) = A.InvalidState) & (Npy.WriteIntegers(w, integers, 1) = A.InvalidState) & (Npy.Finish(w) = A.InvalidState));
+  (* A refused call adds nothing *)
+  ASSERT(Npy.Create(w, P.In("s.npy"), A.Real32, 1) = A.Ok); ASSERT((Npy.Write(w, reals, 2) = A.Inexact) & (Npy.Write(w, reals, -1) = A.InvalidRange) & (Npy.Write(w, reals, Many + 1) = A.InvalidRange) & (Npy.WriteIntegers(w, integers, 1) = A.WrongKind));
+  ASSERT((Npy.Write(w, reals, 1) = A.Ok) & (Npy.Finish(w) = A.Ok) & (Npy.Load(P.In("s.npy"), back, rows, columns) = A.Ok) & (rows = 1) & (back[0] = 1.0));
+  ASSERT((Npy.SaveRows(P.In("s.npy"), reals, 1000001, 0) = A.InvalidRange) & (Npy.SaveRows(P.In("e.npy"), reals, 1000000, 0) = A.Ok));
+  ASSERT((Npy.Create(w, P.In("e.npy"), A.Complex, 9223372036854775807) = A.InvalidRange) & (Npy.Create(w, P.In("e.npy"), A.Complex, 4611686018427387904) = A.InvalidRange));   (* too many columns to count *)
+  ASSERT((Npy.Create(w, P.In("s.npy"), A.Real, 0) = A.InvalidRange) & (Npy.Create(w, P.In("none/s.npy"), A.Integer, 0) = A.InvalidRange) & (Npy.Finish(w) = A.InvalidState));   (* no columns *)
+  ASSERT((Npy.CreateVector(w, P.In("s.npy"), A.Real16) = A.InvalidRange) & (Npy.CreateVector(w, P.In("s.npy"), 0) = A.InvalidRange) & (Npy.CreateVector(w, P.In("none/s.npy"), A.Real) = A.NotFound));
+  ASSERT((Npy.CreateVector(w, P.In("s.npy"), A.Real) = A.Ok) & (Npy.CreateVector(w, P.In("x.npy"), A.Real) = A.InvalidState) & (Npy.Create(w, P.In("x.npy"), A.Real, 0) = A.InvalidState)); Npy.Discard(w);
+  ASSERT((Npy.Create(w, P.In("s.npy"), A.Real16, 1) = A.InvalidRange)
+ & (Npy.Create(w, P.In("s.npy"), 0, 1) = A.InvalidRange) & (Npy.Create(w, P.In("s.npy"), 15, 1) = A.InvalidRange) & (Npy.Create(w, P.In("s.npy"), A.Real, -1) = A.InvalidRange));
+  ASSERT((Npy.Create(w, P.In("none/s.npy"), A.Real, 1) = A.NotFound) & (Npy.Save(P.In("s.npy"), reals, Many + 1) = A.InvalidRange) & (Npy.SaveRows(P.In("s.npy"), reals, -1, 1) = A.InvalidRange) & (Npy.SaveRows(P.In("s.npy"), reals, 1, -1) = A.InvalidRange));
+  ASSERT((Npy.Load(P.In("s.npy"), back, rows, columns) = A.Ok) & (rows = 1))
+END Safe;
+
+
+PROCEDURE Test*;
+VAR k: INTEGER;
+BEGIN Bytes; FOR k := A.Integer TO A.Boolean DO Integer(k) END; Rounding; Blocks; Safe
+END Test;
+END Writing.
